@@ -58,25 +58,76 @@ import java.net.InetAddress
 import androidx.lifecycle.viewmodel.compose.viewModel
 import android.util.Log
 import android.view.WindowManager
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.material.icons.filled.Map
+import androidx.compose.runtime.*
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import org.osmdroid.tileprovider.tilesource.TileSourceFactory
+import org.osmdroid.util.GeoPoint
+import org.osmdroid.views.MapView
+import org.osmdroid.views.overlay.Marker
+import kotlinx.coroutines.flow.update
+import android.Manifest
+import android.content.pm.PackageManager
+import android.os.Looper
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.runtime.LaunchedEffect
+import com.google.android.gms.location.LocationCallback
+import com.google.android.gms.location.LocationRequest
+import com.google.android.gms.location.LocationResult
+import com.google.android.gms.location.LocationServices
+import com.google.android.gms.location.Priority
+import android.graphics.Color as AndroidColor
+import android.graphics.Paint
+import org.osmdroid.views.overlay.Polyline
+import android.view.MotionEvent
+import androidx.compose.material.icons.filled.LocationSearching
+import androidx.compose.material.icons.filled.MyLocation
+import androidx.compose.material3.FloatingActionButton
+import androidx.compose.material3.MaterialTheme
+import android.annotation.SuppressLint
 
+data class TelemetryUiState(
+    val forceCurveData: List<Offset> = emptyList(),
+    val distance: Float = 0f,
+    val speed: Float = 0f,
+    val isPaused: Boolean = false,
+    val onOuting: Boolean = false,
+    val boatPosition: GeoPoint? = null,
+    val phonePosition: GeoPoint? = null,
+    val outingPath: List<GeoPoint> = emptyList()
+)
 class TelemetryViewModel : ViewModel() {
-    private val forceCurveData = MutableStateFlow<List<Offset>>(emptyList())
-    val readOnlyForceCurveData = forceCurveData.asStateFlow()
-
-    private val distance = MutableStateFlow(0f)
-    val readOnlyDistance = distance.asStateFlow()
-
-    private val speed = MutableStateFlow(0f)
-    val readOnlySpeed = speed.asStateFlow()
-
-    var paused = MutableStateFlow(false)
+    private val state = MutableStateFlow(TelemetryUiState())
+    val readOnlyState = state.asStateFlow()
 
     init {
         startListening()
     }
 
     fun togglePause() {
-        paused.value = !paused.value
+        state.update { it.copy(isPaused = !it.isPaused)}
+    }
+
+    fun toggleOutingStatus() {
+        state.update { current ->
+            val startingNewOuting = !current.onOuting
+            current.copy(
+                onOuting = startingNewOuting,
+                outingPath = if (startingNewOuting) emptyList() else current.outingPath
+            )
+        }
+    }
+
+    fun updatePhonePosition(geoPoint: GeoPoint) {
+        state.update { it.copy(phonePosition = geoPoint) }
     }
 
     private fun startListening() {
@@ -91,7 +142,7 @@ class TelemetryViewModel : ViewModel() {
                     val packet = DatagramPacket(buffer, buffer.size)
                     socket.receive(packet)
 
-                    if (!paused.value) {
+                    if (!state.value.isPaused) {
                         val jString = String(packet.data, 0, packet.length)
                         Log.d("UDP", "Received raw packet: $jString")
                         parseData(jString)
@@ -103,29 +154,50 @@ class TelemetryViewModel : ViewModel() {
         }
     }
 
-    private fun parseData(jstring: String) {
+    private fun parseData(jString: String) {
         try {
-            val json = JSONObject(jstring)
+            val json = JSONObject(jString)
             val force = json.getDouble("force").toFloat()
             val angle = json.getDouble("angle").toFloat()
             val dist = json.getDouble("distance").toFloat()
             val spd = json.getDouble("speed").toFloat()
+            val lat = json.getDouble("latitude")
+            val lon = json.getDouble("longitude")
             // TODO
 
             val newPoint = Offset(angle, force)
 
-            val updatedForceCurveData = forceCurveData.value.toMutableList()
+            state.update { currentState ->
+                val updatedForceCurveData = currentState.forceCurveData.toMutableList()
+                if (updatedForceCurveData.isNotEmpty() && angle < updatedForceCurveData.last().x) {
+                    updatedForceCurveData.clear()
+                }
+                updatedForceCurveData.add(newPoint)
+                if (updatedForceCurveData.size > 1000) updatedForceCurveData.removeAt(0)
 
-            if (updatedForceCurveData.isNotEmpty() && angle < updatedForceCurveData.last().x) {
-                updatedForceCurveData.clear()
+                val isValidGPS = lat != 0.0 || lon != 0.0
+                val newPos = if (isValidGPS) GeoPoint(lat, lon) else null
+
+                val lastPoint = currentState.outingPath.lastOrNull()
+                val updatedOutingPath = if (
+                    newPos != null &&
+                    currentState.onOuting &&
+                    !currentState.isPaused &&
+                    (lastPoint == null || lastPoint.distanceToAsDouble(newPos) >= 3.0)
+                ) {
+                    currentState.outingPath + newPos
+                } else {
+                    currentState.outingPath
+                }
+
+                currentState.copy(
+                    forceCurveData = updatedForceCurveData,
+                    distance = dist,
+                    speed = spd,
+                    boatPosition = newPos ?: currentState.boatPosition,
+                    outingPath = updatedOutingPath,
+                )
             }
-            updatedForceCurveData.add(newPoint)
-
-            if (updatedForceCurveData.size > 1000) updatedForceCurveData.removeAt(0)
-
-            forceCurveData.value = updatedForceCurveData
-            distance.value = dist
-            speed.value = spd
         } catch (e: Exception) {
             Log.e("UDP", "Failed to parse JSON", e)
             e.printStackTrace()
@@ -136,6 +208,9 @@ class TelemetryViewModel : ViewModel() {
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+
+        org.osmdroid.config.Configuration.getInstance().userAgentValue = packageName
+
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         enableEdgeToEdge()
         setContent {
@@ -158,17 +233,263 @@ class MainActivity : ComponentActivity() {
 fun MainApp(modifier: Modifier = Modifier) {
     val config = LocalConfiguration.current
     val isLandscape = config.orientation == Configuration.ORIENTATION_LANDSCAPE
+    var isMap by rememberSaveable { mutableStateOf(false) }
+    val view: TelemetryViewModel = viewModel()
+    val state by view.readOnlyState.collectAsState()
 
-    if (isLandscape) {
-        LandscapeMode()
+    PhoneLocationTracker(
+        onOuting = state.onOuting,
+        onLocationUpdate = view::updatePhonePosition
+    )
+
+    val activePosition = if (state.onOuting) state.boatPosition else state.phonePosition
+
+    if (isMap) {
+        MapMode(
+            modifier = modifier,
+            position = activePosition,
+            onOuting = state.onOuting,
+            outingPath = state.outingPath,
+            toggleMap = { isMap = false }
+        )
     } else {
-        PortraitMode()
+        if (isLandscape) {
+            LandscapeMode(
+                modifier = modifier,
+                state = state,
+                toggleMap = { isMap = true },
+                togglePause = view::togglePause,
+                toggleOutingStatus = view::toggleOutingStatus
+            )
+        } else {
+            PortraitMode()
+        }
+    }
+}
+
+@SuppressLint("MissingPermission")
+@Composable
+fun PhoneLocationTracker(
+    onOuting: Boolean,
+    onLocationUpdate: (GeoPoint) -> Unit
+) {
+    val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
+
+    var hasPermission by remember {
+        mutableStateOf(
+            ContextCompat.checkSelfPermission(
+                context, Manifest.permission.ACCESS_FINE_LOCATION
+            ) == PackageManager.PERMISSION_GRANTED ||
+                    ContextCompat.checkSelfPermission(
+                        context, Manifest.permission.ACCESS_COARSE_LOCATION
+                    ) == PackageManager.PERMISSION_GRANTED
+        )
+    }
+
+    val permissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestMultiplePermissions()
+    ) { permissions ->
+        hasPermission = permissions[Manifest.permission.ACCESS_FINE_LOCATION] == true ||
+                permissions[Manifest.permission.ACCESS_COARSE_LOCATION] == true
+    }
+
+    // Ask for permission once on launch if not already granted
+    LaunchedEffect(Unit) {
+        if (!hasPermission) {
+            permissionLauncher.launch(
+                arrayOf(
+                    Manifest.permission.ACCESS_FINE_LOCATION,
+                    Manifest.permission.ACCESS_COARSE_LOCATION
+                )
+            )
+        }
+    }
+
+    // Start/stop GPS updates based on permission, outing state, and app lifecycle
+    DisposableEffect(hasPermission, onOuting, lifecycleOwner) {
+        if (!hasPermission || onOuting) {
+            return@DisposableEffect onDispose {}
+        }
+
+        val fusedClient = LocationServices.getFusedLocationProviderClient(context)
+        val locationRequest = LocationRequest.Builder(
+            Priority.PRIORITY_HIGH_ACCURACY,
+            3000L // Update every 3 seconds
+        ).setMinUpdateDistanceMeters(2f).build()
+
+        val locationCallback = object : LocationCallback() {
+            override fun onLocationResult(result: LocationResult) {
+                result.lastLocation?.let { loc ->
+                    onLocationUpdate(GeoPoint(loc.latitude, loc.longitude))
+                }
+            }
+        }
+
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_RESUME -> {
+                    fusedClient.requestLocationUpdates(
+                        locationRequest,
+                        locationCallback,
+                        Looper.getMainLooper()
+                    )
+                }
+                Lifecycle.Event.ON_PAUSE -> {
+                    fusedClient.removeLocationUpdates(locationCallback)
+                }
+                else -> {}
+            }
+        }
+
+        lifecycleOwner.lifecycle.addObserver(observer)
+
+        if (lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
+            fusedClient.requestLocationUpdates(
+                locationRequest,
+                locationCallback,
+                Looper.getMainLooper()
+            )
+        }
+
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+            fusedClient.removeLocationUpdates(locationCallback)
+        }
+    }
+}
+
+@SuppressLint("ClickableViewAccessibility")
+@Composable
+fun MapMode(
+    modifier: Modifier = Modifier,
+    position: GeoPoint? = null,
+    onOuting: Boolean = false,
+    outingPath: List<GeoPoint> = emptyList(),
+    toggleMap: () -> Unit = {},
+) {
+    val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
+
+    var hasInitialCenter by remember { mutableStateOf(position != null) }
+    var isAutoFollowing by remember { mutableStateOf(true) }
+
+    val mapView = remember {
+        MapView(context).apply {
+            setTileSource(TileSourceFactory.MAPNIK)
+            setMultiTouchControls(true)
+            controller.setZoom(15.0)
+            position?.let { controller.setCenter(it) }
+            setOnTouchListener { _, event ->
+                if (event.action == MotionEvent.ACTION_MOVE) {
+                    isAutoFollowing = false
+                }
+                false
+            }
+        }
+    }
+
+    val pathOverlay = remember {
+        Polyline().apply {
+            outlinePaint.color = AndroidColor.RED
+            outlinePaint.strokeWidth = 10f
+            outlinePaint.strokeCap = Paint.Cap.ROUND
+            outlinePaint.strokeJoin = Paint.Join.ROUND
+            mapView.overlays.add(this)
+        }
+    }
+
+    val marker = remember {
+        Marker(mapView).apply {
+            setAnchor(Marker.ANCHOR_CENTER, Marker.ANCHOR_CENTER)
+            mapView.overlays.add(this)
+        }
+    }
+
+    DisposableEffect(lifecycleOwner, mapView) {
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_RESUME -> mapView.onResume()
+                Lifecycle.Event.ON_PAUSE -> mapView.onPause()
+                else -> {}
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+            mapView.onDetach()
+        }
+    }
+
+    Box(modifier = modifier.fillMaxSize()) {
+        AndroidView(
+            factory = { mapView },
+            modifier = Modifier.fillMaxSize(),
+            update = { map ->
+                // Toggle online tile fetching vs. offline cached mode
+                map.setUseDataConnection(!onOuting)
+
+                pathOverlay.setPoints(outingPath)
+
+                if (position != null) {
+                    if (!hasInitialCenter) {
+                        map.controller.setCenter(position)
+                        hasInitialCenter = true
+                    } else if (isAutoFollowing) {
+                        map.controller.animateTo(position)
+                    }
+
+                    marker.isEnabled = true
+                    marker.position = position
+
+                    val iconRes =
+                        if (onOuting) R.drawable.ic_navigation else R.drawable.ic_smartphone
+                    marker.icon = ContextCompat.getDrawable(context, iconRes)
+                } else {
+                    marker.isEnabled = false
+                }
+
+                map.invalidate()
+            }
+        )
+
+        Button(
+            onClick = toggleMap,
+            modifier = Modifier.align(Alignment.TopEnd).padding(16.dp)
+        ) {
+            Text("Exit Map")
+        }
+
+        FloatingActionButton(
+            onClick = {
+                if (position != null) {
+                    isAutoFollowing = true
+                    mapView.controller.animateTo(position)
+                }
+            },
+            modifier = Modifier
+                .align(Alignment.BottomEnd)
+                .padding(16.dp),
+            containerColor = if (isAutoFollowing) {
+                MaterialTheme.colorScheme.primaryContainer
+            } else {
+                MaterialTheme.colorScheme.surface
+            }
+        ) {
+            Icon(
+                imageVector = if (isAutoFollowing) {
+                    Icons.Default.MyLocation
+                } else {
+                    Icons.Default.LocationSearching
+                },
+                contentDescription = "Center on position"
+            )
+        }
     }
 }
 
 @Composable
 fun PortraitMode() {
-    RowingTelemetryTheme() {
         Box(
             modifier = Modifier.fillMaxSize(),
             contentAlignment = Alignment.Center
@@ -178,50 +499,56 @@ fun PortraitMode() {
                 fontSize = 32.sp
             )
         }
-    }
 }
 enum class NavScreen { HOME, ROWER, COACH }
 
 @Composable
-fun LandscapeMode(modifier: Modifier = Modifier) {
-    RowingTelemetryTheme {
+fun LandscapeMode(
+    modifier: Modifier = Modifier,
+    state: TelemetryUiState = TelemetryUiState(),
+    toggleMap: () -> Unit = {},
+    togglePause: () -> Unit = {},
+    toggleOutingStatus: () -> Unit,
+) {
         var screen by rememberSaveable() {
             mutableStateOf(NavScreen.HOME)
         }
 
-        val view: TelemetryViewModel = viewModel()
-        val forceAngleData by view.readOnlyForceCurveData.collectAsState()
-        val distance by view.readOnlyDistance.collectAsState()
-        val speed by view.readOnlySpeed.collectAsState()
-
         when (screen) {
             NavScreen.HOME -> {
                 HomeScreen(
-                    navigator = { target -> screen = target }
+                    navigator = { target -> screen = target },
+                    toggleMap = toggleMap
                 )
             }
             NavScreen.ROWER -> DataScreen(
-                forceAngleData = forceAngleData,
-                distance = distance,
-                speed = speed,
+                forceAngleData = state.forceCurveData,
+                distance = state.distance,
+                speed = state.speed,
                 goToHome = { screen = NavScreen.HOME },
-                view = view
+                isPaused = state.isPaused,
+                togglePause = togglePause,
+                onOuting = state.onOuting,
+                toggleOutingStatus = toggleOutingStatus
             ) // TODO
             NavScreen.COACH -> DataScreen(
-                forceAngleData = forceAngleData,
-                distance = distance,
-                speed = speed,
+                forceAngleData = state.forceCurveData,
+                distance = state.distance,
+                speed = state.speed,
                 goToHome = { screen = NavScreen.HOME },
-                view = view
+                isPaused = state.isPaused,
+                togglePause = togglePause,
+                onOuting = state.onOuting,
+                toggleOutingStatus = toggleOutingStatus
             ) // TODO
         }
-    }
 }
 
 @Composable
 fun HomeScreen(
+    modifier: Modifier = Modifier,
     navigator: (NavScreen) -> Unit,
-    modifier: Modifier = Modifier
+    toggleMap: () -> Unit = {},
 ) {
     Column(
         modifier = Modifier.fillMaxSize()
@@ -249,12 +576,29 @@ fun HomeScreen(
                 onClick = {
                     navigator(NavScreen.ROWER)
                 },
-                shape = RoundedCornerShape(48.dp)
+                shape = RoundedCornerShape(48.dp),
+                contentPadding = PaddingValues(16.dp)
             ) {
                 Text(
                     text = "I am a rower",
-                    fontSize = 48.sp
+                    fontSize = 48.sp,
+                    lineHeight = 50.sp,
+                    textAlign = TextAlign.Center
                     )
+            }
+            RowingVerticalDivider()
+            IconButton(
+                onClick = toggleMap,
+                modifier = Modifier
+                    .weight(0.5f)
+                    .fillMaxHeight(),
+                shape = RoundedCornerShape(48.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Default.Map,
+                    contentDescription = "Open Map",
+                    modifier = Modifier.fillMaxSize()
+                )
             }
             RowingVerticalDivider()
             Button(
@@ -264,28 +608,38 @@ fun HomeScreen(
                 onClick = {
                     navigator(NavScreen.COACH)
                 },
-                shape = RoundedCornerShape(48.dp)
+                shape = RoundedCornerShape(48.dp),
+                contentPadding = PaddingValues(16.dp)
             ) {
                 Text(
                     text = "I am a coach",
-                    fontSize = 48.sp
+                    fontSize = 48.sp,
+                    lineHeight = 50.sp,
+                    textAlign = TextAlign.Center
                     )
             }
         }
     }
 }
 
+@Preview(
+    showBackground = true,
+    device = "spec:orientation=landscape,width=411dp,height=891dp"
+)
 @Composable
 fun DataScreen(
     modifier: Modifier = Modifier,
-    forceAngleData: List<Offset>,
-    distance: Float,
-    speed: Float,
+    forceAngleData: List<Offset> = emptyList(),
+    distance: Float = 0.0f,
+    speed: Float = 0.0f,
     goToHome: () -> Unit = {},
-    view: TelemetryViewModel,
+    isPaused: Boolean = false,
+    togglePause: () -> Unit = {},
+    onOuting: Boolean = false,
+    toggleOutingStatus: () -> Unit = {}
 ) {
     Row(
-        modifier = Modifier.fillMaxSize()
+        modifier = modifier.fillMaxSize()
     ) {
         //ForceCurve(rowers)
         ForceCurve(
@@ -296,11 +650,18 @@ fun DataScreen(
         Column(
             modifier = Modifier.weight(1f)
         ) {
-            SingleValDisplay("Boat Speed", speed.toString())
+            SingleValDisplay("Boat Speed", speed.toString(), Modifier.weight(1f))
             RowingHorizontalDivider()
-            SingleValDisplay(name = "Distance(m)", data = distance.toString())
+            SingleValDisplay(name = "Distance(m)", data = distance.toString(), Modifier.weight(1f))
             RowingHorizontalDivider()
-            NavPanel(goToHome = goToHome, view = view)
+            NavPanel(
+                modifier = Modifier.weight(1f),
+                goToHome = goToHome,
+                isPaused = isPaused,
+                togglePause = togglePause,
+                onOuting = onOuting,
+                toggleOutingStatus = toggleOutingStatus
+            )
         }
     }
 }
@@ -412,7 +773,8 @@ fun SingleValDisplay(
     modifier: Modifier = Modifier
 ) {
     Column(
-        modifier = Modifier.fillMaxWidth()
+        modifier = modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.Center
     ) {
         Text(
             text = name,
@@ -430,14 +792,31 @@ fun SingleValDisplay(
 fun NavPanel(
     modifier: Modifier = Modifier,
     goToHome: () -> Unit,
-    view: TelemetryViewModel
+    isPaused: Boolean = false,
+    togglePause: () -> Unit = {},
+    onOuting: Boolean = false,
+    toggleOutingStatus: () -> Unit = {}
 ) {
-    val isPaused by view.paused.collectAsState()
     Row(
-        modifier = Modifier.padding(horizontal = 24.dp, vertical = 20.dp)
+        modifier = modifier.padding(horizontal = 8.dp, vertical = 8.dp)
     ) {
+        Button(
+            onClick = toggleOutingStatus,
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxHeight(),
+            shape = RoundedCornerShape(48.dp),
+        ) {
+            Text(
+                text = if (onOuting) "End Outing" else "Start Outing",
+                fontSize = 18.sp,
+                lineHeight = 20.sp,
+                textAlign = TextAlign.Center
+            )
+        }
+        RowingVerticalDivider()
         IconButton(
-            onClick = { view.togglePause() },
+            onClick = togglePause,
             modifier = Modifier
                 .weight(1f)
                 .fillMaxHeight(),
@@ -459,7 +838,9 @@ fun NavPanel(
         ) {
             Text(
                 text = "Back",
-                fontSize = 48.sp
+                fontSize = 18.sp,
+                lineHeight = 20.sp,
+                textAlign = TextAlign.Center
             )
         }
     }
