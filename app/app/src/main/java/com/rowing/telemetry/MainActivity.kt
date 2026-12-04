@@ -159,7 +159,6 @@ class TelemetryViewModel : ViewModel() {
             val json = JSONObject(jString)
             val force = json.getDouble("force").toFloat()
             val angle = json.getDouble("angle").toFloat()
-            val dist = json.getDouble("distance").toFloat()
             val spd = json.getDouble("speed").toFloat()
             val lat = json.getDouble("latitude")
             val lon = json.getDouble("longitude")
@@ -188,6 +187,17 @@ class TelemetryViewModel : ViewModel() {
                     currentState.outingPath + newPos
                 } else {
                     currentState.outingPath
+                }
+
+                var dist = currentState.distance
+                if (
+                    newPos != null &&
+                    currentState.onOuting &&
+                    !currentState.isPaused &&
+                    lastPoint != null &&
+                    (lastPoint.distanceToAsDouble(newPos) >= 3.0)
+                ) {
+                    dist += lastPoint.distanceToAsDouble(newPos).toFloat()
                 }
 
                 currentState.copy(
