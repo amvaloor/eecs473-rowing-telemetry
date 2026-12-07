@@ -93,6 +93,7 @@ import androidx.compose.material.icons.filled.MyLocation
 import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.MaterialTheme
 import android.annotation.SuppressLint
+import org.osmdroid.util.TileSystem
 
 data class TelemetryUiState(
     val forceCurveData: List<Offset> = emptyList(),
@@ -121,6 +122,7 @@ class TelemetryViewModel : ViewModel() {
             val startingNewOuting = !current.onOuting
             current.copy(
                 onOuting = startingNewOuting,
+                distance = if (startingNewOuting) 0.0f else current.distance,
                 outingPath = if (startingNewOuting) emptyList() else current.outingPath
             )
         }
@@ -388,6 +390,21 @@ fun MapMode(
         MapView(context).apply {
             setTileSource(TileSourceFactory.MAPNIK)
             setMultiTouchControls(true)
+
+            setVerticalMapRepetitionEnabled(false)
+            setHorizontalMapRepetitionEnabled(false)
+
+            val tileSystem = MapView.getTileSystem()
+            setScrollableAreaLimitLatitude(tileSystem.maxLatitude, tileSystem.minLatitude, 0)
+            setScrollableAreaLimitLongitude(tileSystem.minLongitude, tileSystem.maxLongitude, 0)
+
+            post {
+                if (width > 0 && height > 0) {
+                    val maxDimension = maxOf(width, height).toDouble()
+                    minZoomLevel = kotlin.math.log2(maxDimension / TileSystem.getTileSize())
+                }
+            }
+
             controller.setZoom(15.0)
             position?.let { controller.setCenter(it) }
             setOnTouchListener { _, event ->
@@ -713,8 +730,10 @@ fun ForceCurve(
             path = path,
             canvasWidth = canvasWidth,
             canvasHeight = canvasHeight,
-            fixedMaxX = 1000f,
-            fixedMaxY = 1000f,
+            maxX = 40f,
+            minX = -70f,
+            maxY = 500f,
+            minY = 0f,
             adjustment = adjustment
         )
     }
@@ -726,8 +745,10 @@ fun DrawScope.updateSingleCurve(
     color: Color = Color.Blue,
     canvasWidth: Float = 100f,
     canvasHeight: Float = 100f,
-    fixedMaxX: Float = 1000f,
-    fixedMaxY: Float = 1000f,
+    maxX: Float = 1000f,
+    maxY: Float = 1000f,
+    minX: Float = 0f,
+    minY: Float = 0f,
     adjustment: Float
 ) {
     path.reset()
@@ -736,9 +757,15 @@ fun DrawScope.updateSingleCurve(
     val graphWidth = canvasWidth - (adjustment * 2)
     val graphHeight = canvasHeight - (adjustment * 2)
 
+    val xRange = (maxX - minX).takeIf { it != 0f } ?: 1f
+    val yRange = (maxY - minY).takeIf { it != 0f } ?: 1f
+
     data.forEachIndexed { index, point ->
-        val x = adjustment + (point.x / fixedMaxX) * graphWidth
-        val y = (canvasHeight - adjustment) - ((point.y / fixedMaxY) * graphHeight)
+        val xNorm = ((point.x - minX) / xRange).coerceIn(0f, 1f)
+        val yNorm = ((point.y - minY) / yRange).coerceIn(0f, 1f)
+        
+        val x = adjustment + xNorm * graphWidth
+        val y = (canvasHeight - adjustment) - (yNorm * graphHeight)
 
         if (index == 0) {
             path.moveTo(x, y)
