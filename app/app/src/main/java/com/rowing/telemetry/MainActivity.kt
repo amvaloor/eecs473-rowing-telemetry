@@ -95,6 +95,15 @@ import androidx.compose.material3.MaterialTheme
 import android.annotation.SuppressLint
 import org.osmdroid.util.TileSystem
 import androidx.activity.compose.BackHandler
+import androidx.compose.material.icons.filled.History
+import com.rowing.telemetry.data.history.OutingDAO
+import com.rowing.telemetry.data.history.OutingEntity
+import com.rowing.telemetry.data.history.OutingMetricsCalculator
+import com.rowing.telemetry.data.history.OutingSampleEntity
+import com.rowing.telemetry.data.history.RowingDatabase
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.stateIn
 
 data class TelemetryUiState(
     val forceCurveData: List<Offset> = emptyList(),
@@ -106,9 +115,16 @@ data class TelemetryUiState(
     val phonePosition: GeoPoint? = null,
     val outingPath: List<GeoPoint> = emptyList()
 )
-class TelemetryViewModel : ViewModel() {
+class TelemetryViewModel(
+    private val outingDao: OutingDAO
+) : ViewModel() {
     private val state = MutableStateFlow(TelemetryUiState())
     val readOnlyState = state.asStateFlow()
+
+    private val recordingLock = Any()
+    private val recordingSamples = mutableListOf<OutingSampleEntity>()
+    private var outingStartTimeMillis: Long? = null
+    private var outingStartDistanceMeters: Float = 0f
 
     init {
         startListening()
@@ -119,12 +135,30 @@ class TelemetryViewModel : ViewModel() {
     }
 
     fun toggleOutingStatus() {
+        var stoppedOutingSnapshot: TelemetryUiState? = null
+
         state.update { current ->
             val startingNewOuting = !current.onOuting
+            if (!startingNewOuting && current.onOuting) {
+                stoppedOutingSnapshot = current
+            }
             current.copy(
                 onOuting = startingNewOuting,
                 distance = if (startingNewOuting) 0.0f else current.distance,
                 outingPath = if (startingNewOuting) emptyList() else current.outingPath
+            )
+        }
+
+        stoppedOutingSnapshot?.let { stopped ->
+            onTelemetrySample(
+                onOuting = false,
+                timestampMillis = System.currentTimeMillis(),
+                force = 0f,
+                angle = 0f,
+                speedMps = 0f,
+                totalDistanceMeters = stopped.distance,
+                lat = stopped.boatPosition?.latitude,
+                lon = stopped.boatPosition?.longitude
             )
         }
     }
@@ -168,6 +202,8 @@ class TelemetryViewModel : ViewModel() {
             // TODO
 
             val newPoint = Offset(angle, force)
+            val isValidGPS = lat != 0.0 || lon != 0.0
+            val newPos = if (isValidGPS) GeoPoint(lat, lon) else null
 
             state.update { currentState ->
                 val updatedForceCurveData = currentState.forceCurveData.toMutableList()
@@ -176,9 +212,6 @@ class TelemetryViewModel : ViewModel() {
                 }
                 updatedForceCurveData.add(newPoint)
                 if (updatedForceCurveData.size > 1000) updatedForceCurveData.removeAt(0)
-
-                val isValidGPS = lat != 0.0 || lon != 0.0
-                val newPos = if (isValidGPS) GeoPoint(lat, lon) else null
 
                 val lastPoint = currentState.outingPath.lastOrNull()
                 val updatedOutingPath = if (
@@ -211,9 +244,102 @@ class TelemetryViewModel : ViewModel() {
                     outingPath = updatedOutingPath,
                 )
             }
+
+            val latest = state.value
+            onTelemetrySample(
+                onOuting = latest.onOuting && !latest.isPaused,
+                timestampMillis = System.currentTimeMillis(),
+                force = force,
+                angle = angle,
+                speedMps = spd,
+                totalDistanceMeters = latest.distance,
+                lat = newPos?.latitude,
+                lon = newPos?.longitude
+            )
         } catch (e: Exception) {
             Log.e("UDP", "Failed to parse JSON", e)
             e.printStackTrace()
+        }
+    }
+
+
+    val outings: StateFlow<List<OutingEntity>> = outingDao.observeOutings()
+        .stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.WhileSubscribed(5_000),
+            initialValue = emptyList()
+        )
+
+    fun onTelemetrySample(
+        onOuting: Boolean,
+        timestampMillis: Long,
+        force: Float,
+        angle: Float,
+        speedMps: Float,
+        totalDistanceMeters: Float,
+        lat: Double?,
+        lon: Double?
+    ) {
+        var completedBatch: Triple<Long, Long, List<OutingSampleEntity>>? = null
+        var finalDistance = 0f
+
+        synchronized(recordingLock) {
+            if (onOuting) {
+                if (outingStartTimeMillis == null) {
+                    outingStartTimeMillis = timestampMillis
+                    outingStartDistanceMeters = totalDistanceMeters
+                    recordingSamples.clear()
+                }
+                recordingSamples.add(
+                    OutingSampleEntity(
+                        outingId = 0L,
+                        timestampMillis = timestampMillis,
+                        force = force,
+                        angle = angle,
+                        speedMps = speedMps,
+                        distanceMeters = totalDistanceMeters,
+                        lat = lat,
+                        lon = lon
+                    )
+                )
+            } else if (outingStartTimeMillis != null) {
+                val startMs = outingStartTimeMillis!!
+                val endMs = timestampMillis.coerceAtLeast(startMs)
+                finalDistance = (totalDistanceMeters - outingStartDistanceMeters).coerceAtLeast(0f)
+                completedBatch = Triple(startMs, endMs, recordingSamples.toList())
+                outingStartTimeMillis = null
+                outingStartDistanceMeters = 0f
+                recordingSamples.clear()
+            }
+        }
+
+        completedBatch?.let { (startMs, endMs, samplesSnapshot) ->
+            viewModelScope.launch(Dispatchers.IO) {
+                val metrics = OutingMetricsCalculator.calculate(
+                    samples = samplesSnapshot,
+                    startTimeMillis = startMs,
+                    endTimeMillis = endMs,
+                    totalDistanceMeters = finalDistance
+                )
+                val outing = OutingEntity(
+                    startTimeMillis = startMs,
+                    endTimeMillis = endMs,
+                    durationMillis = metrics.durationMillis,
+                    distanceMeters = metrics.distanceMeters,
+                    peakForce = metrics.peakForce,
+                    avgSplitSecPer500m = metrics.avgSplitSecPer500m,
+                    avgSPM = metrics.avgSPM,
+                    avgCatchAngle = metrics.avgCatchAngle,
+                    avgReleaseAngle = metrics.avgReleaseAngle
+                )
+                outingDao.insertOutingWithSamples(outing, samplesSnapshot)
+            }
+        }
+    }
+
+    fun deleteOuting(outingId: Long) {
+        viewModelScope.launch(Dispatchers.IO) {
+            outingDao.deleteOutingById(outingId)
         }
     }
 }
@@ -238,10 +364,7 @@ class MainActivity : ComponentActivity() {
     }
 }
 
-@Preview(
-    showBackground = true,
-    device = "spec:orientation=landscape,width=411dp,height=891dp"
-)
+
 @Composable
 fun MainApp(modifier: Modifier = Modifier) {
     val config = LocalConfiguration.current
@@ -487,7 +610,9 @@ fun MapMode(
 
         Button(
             onClick = toggleMap,
-            modifier = Modifier.align(Alignment.TopEnd).padding(16.dp)
+            modifier = Modifier
+                .align(Alignment.TopEnd)
+                .padding(16.dp)
         ) {
             Text("Exit Map")
         }
@@ -534,13 +659,17 @@ fun PortraitMode() {
 }
 enum class NavScreen { HOME, ROWER, COACH }
 
+@Preview(
+    showBackground = true,
+    device = "spec:orientation=landscape,width=411dp,height=891dp"
+)
 @Composable
 fun LandscapeMode(
     modifier: Modifier = Modifier,
     state: TelemetryUiState = TelemetryUiState(),
     toggleMap: () -> Unit = {},
     togglePause: () -> Unit = {},
-    toggleOutingStatus: () -> Unit,
+    toggleOutingStatus: () -> Unit = {},
 ) {
         var screen by rememberSaveable() {
             mutableStateOf(NavScreen.HOME)
@@ -601,26 +730,53 @@ fun HomeScreen(
         Row(
             modifier = Modifier
                 .padding(horizontal = 24.dp, vertical = 20.dp)
-                .fillMaxWidth(),
+                .fillMaxWidth()
+                .weight(1f),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.Center
+            horizontalArrangement = Arrangement.spacedBy(16.dp)
         ) {
-            Button(
+            Column (
                 modifier = Modifier
                     .weight(1f)
                     .fillMaxHeight(),
-                onClick = {
-                    navigator(NavScreen.ROWER)
-                },
-                shape = RoundedCornerShape(48.dp),
-                contentPadding = PaddingValues(16.dp)
+                verticalArrangement = Arrangement.spacedBy(16.dp)
             ) {
-                Text(
-                    text = "I am a rower",
-                    fontSize = 48.sp,
-                    lineHeight = 50.sp,
-                    textAlign = TextAlign.Center
+                Button(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxHeight()
+                        .fillMaxWidth(),
+                    onClick = {
+                        navigator(NavScreen.ROWER)
+                    },
+                    shape = RoundedCornerShape(48.dp),
+                    contentPadding = PaddingValues(16.dp)
+                ) {
+                    Text(
+                        text = "I am a rower",
+                        fontSize = 48.sp,
+                        lineHeight = 50.sp,
+                        textAlign = TextAlign.Center
                     )
+                }
+                Button(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxHeight()
+                        .fillMaxWidth(),
+                    onClick = {
+                        navigator(NavScreen.COACH)
+                    },
+                    shape = RoundedCornerShape(48.dp),
+                    contentPadding = PaddingValues(16.dp)
+                ) {
+                    Text(
+                        text = "I am a coach",
+                        fontSize = 48.sp,
+                        lineHeight = 50.sp,
+                        textAlign = TextAlign.Center
+                    )
+                }
             }
             RowingVerticalDivider()
             IconButton(
@@ -633,26 +789,26 @@ fun HomeScreen(
                 Icon(
                     imageVector = Icons.Default.Map,
                     contentDescription = "Open Map",
-                    modifier = Modifier.fillMaxSize()
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(12.dp)
                 )
             }
             RowingVerticalDivider()
-            Button(
+            IconButton(
+                onClick = {}, // TODO
                 modifier = Modifier
-                    .weight(1f)
+                    .weight(0.5f)
                     .fillMaxHeight(),
-                onClick = {
-                    navigator(NavScreen.COACH)
-                },
-                shape = RoundedCornerShape(48.dp),
-                contentPadding = PaddingValues(16.dp)
+                shape = RoundedCornerShape(48.dp)
             ) {
-                Text(
-                    text = "I am a coach",
-                    fontSize = 48.sp,
-                    lineHeight = 50.sp,
-                    textAlign = TextAlign.Center
-                    )
+                Icon(
+                    imageVector = Icons.Default.History,
+                    contentDescription = "Open History",
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(12.dp)
+                )
             }
         }
     }
