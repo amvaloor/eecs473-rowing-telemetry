@@ -94,6 +94,7 @@ import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.MaterialTheme
 import android.annotation.SuppressLint
 import org.osmdroid.util.TileSystem
+import androidx.activity.compose.BackHandler
 
 data class TelemetryUiState(
     val forceCurveData: List<Offset> = emptyList(),
@@ -255,6 +256,10 @@ fun MainApp(modifier: Modifier = Modifier) {
     )
 
     val activePosition = if (state.onOuting) state.boatPosition else state.phonePosition
+
+    BackHandler(enabled = isMap) {
+        isMap = false
+    }
 
     if (isMap) {
         MapMode(
@@ -539,6 +544,10 @@ fun LandscapeMode(
 ) {
         var screen by rememberSaveable() {
             mutableStateOf(NavScreen.HOME)
+        }
+
+        BackHandler(enabled = screen != NavScreen.HOME) {
+            screen = NavScreen.HOME
         }
 
         when (screen) {
