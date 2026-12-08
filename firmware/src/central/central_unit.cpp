@@ -41,11 +41,15 @@ int CentralUnit::rower_data_receive(char *msg, int msg_len) {
   return 0;
 }
 
-bool CentralUnit::rower_data_send(float force, float angle, float dist, float speed) {
+bool CentralUnit::rower_data_send(float force, float angle, float dist,
+                                  float speed, double lat, double lon) {
   udp.beginPacket(IPAddress(255, 255, 255, 255), 12345);
 
   char jsonbuf[128];
-  snprintf(jsonbuf, 128, "{\"angle\":%.2f, \"force\":%.2f, \"distance\":%.2f, \"speed\":%.2f}", angle, force, dist, speed);
+  snprintf(jsonbuf, 128,
+           "{\"angle\":%.2f, \"force\":%.2f, \"distance\":%.2f, "
+           "\"speed\":%.2f, \"latitude\":%.4f, \"longitude\":%.4f}",
+           angle, force, dist, speed, lat, lon);
 
   udp.print(jsonbuf);
   udp.endPacket();

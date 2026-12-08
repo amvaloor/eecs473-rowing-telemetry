@@ -115,6 +115,7 @@ public:
 
   int rower_data_receive(char *msg, int msg_len);
 
-  bool rower_data_send(float force, float angle, float dist, float speed);
+  bool rower_data_send(float force, float angle, float dist, float speed,
+                       double lat, double lon);
 };
 } // namespace Rowing
