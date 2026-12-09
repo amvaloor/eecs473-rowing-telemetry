@@ -120,10 +120,9 @@ bool ESP_NOW::send_packet(const Packet &p) {
 }
 
 bool ESP_NOW::register_target(const uint8_t *mac_addr) {
-  memcpy(this->target, mac_addr, 6);
-  esp_now_peer_info_t peerInfo = {};
+  esp_now_peer_info_t peerInfo{};
   memcpy(peerInfo.peer_addr, mac_addr, 6);
-  peerInfo.channel = 0;
+  peerInfo.channel = 0; // or 0 to use current channel
   peerInfo.encrypt = false;
 
   if (esp_now_add_peer(&peerInfo) != ESP_OK) {

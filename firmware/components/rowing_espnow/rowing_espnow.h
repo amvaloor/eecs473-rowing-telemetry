@@ -4,10 +4,16 @@
 #include <cstdint>
 #include <freertos/FreeRTOS.h>
 #include <freertos/semphr.h>
+#include <esp_now.h>
 namespace Rowing {
-struct Packet {
-  // TODO
-};
+typedef struct Packet {
+  int seat_number;
+  float accZ;
+  float gyroY;
+  float x_angle; // how feathered the blade is, y-axis of the IMU
+  float y_angle; // catch/finish angle, z-axis of the IMU
+  float force;   // blade force (lbs)
+} struct_message;
 
 struct Node {
   uint8_t mac[6];

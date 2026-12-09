@@ -1,11 +1,18 @@
 #include "central_unit.h"
 #include <Arduino.h>
+#include <WiFi.h>
 
 Rowing::CentralUnit cu("RowingTelemetry", "RowingPassword");
 
 void setup() {
   // Initialization code
+
+  Serial.begin(115200);
+  delay(200);
+
   cu.begin();
+
+  Serial.println("I got here in the code yippee");
 }
 
 void loop() {
@@ -30,5 +37,17 @@ void loop() {
     lat -= 0.001;
     lon += 0.001;
   }
+
+  uint8_t num = WiFi.getMode();
+
+  if(num == 3 || num == 2){
+    Serial.println("I am working");
+  } else {
+    Serial.println("I'm probably not working");
+  }
+
+  delay(1000);
+
+
   delay(2);
 }
