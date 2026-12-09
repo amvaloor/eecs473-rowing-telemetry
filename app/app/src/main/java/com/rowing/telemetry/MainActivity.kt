@@ -456,7 +456,7 @@ fun LandscapeMode(
     onDeleteOuting: (Long) -> Unit = {},
     onSelectUser: (Int) -> Unit = {},
 ) {
-        var screen by rememberSaveable() {
+        var screen by rememberSaveable {
             mutableStateOf(NavScreen.HOME)
         }
 
@@ -552,7 +552,7 @@ fun HomeScreen(
     }
 
     Column(
-        modifier = Modifier.fillMaxSize()
+        modifier = modifier.fillMaxSize()
     ) {
         Box(
             modifier = Modifier.fillMaxWidth(),
@@ -583,8 +583,7 @@ fun HomeScreen(
                         .fillMaxHeight()
                         .fillMaxWidth(),
                     onClick = {
-                        setUser(1)
-                        navigator(NavScreen.ROWER)
+                        showRowerDialog = true
                     },
                     shape = RoundedCornerShape(48.dp),
                     contentPadding = PaddingValues(16.dp)
@@ -708,85 +707,92 @@ val rowerColors = listOf(
 )
 @Composable
 fun ForceCurve(
+    modifier: Modifier = Modifier,
     forceCurves: Map<Int, List<Offset>> = emptyMap(),
     user: Int,
-    modifier: Modifier = Modifier
 ) {
     val path = remember { Path() }
-    Canvas(
+    Box(
         modifier = modifier.fillMaxSize()
     ) {
-        val canvasWidth = size.width
-        val canvasHeight = size.height
+        Canvas(
+            modifier = modifier.fillMaxSize()
+        ) {
+            val canvasWidth = size.width
+            val canvasHeight = size.height
 
-        val strokeWidth = 2.dp.toPx()
-        val adjustment = canvasHeight / 10f
+            val strokeWidth = 2.dp.toPx()
+            val adjustment = canvasHeight / 10f
 
-        // x-axis
-        drawLine(
-            color = Color.Gray,
-            start = Offset(adjustment, canvasHeight - adjustment),
-            end = Offset(canvasWidth - adjustment, canvasHeight - adjustment),
-            strokeWidth = strokeWidth
-        )
+            // x-axis
+            drawLine(
+                color = Color.Gray,
+                start = Offset(adjustment, canvasHeight - adjustment),
+                end = Offset(canvasWidth - adjustment, canvasHeight - adjustment),
+                strokeWidth = strokeWidth
+            )
 
-        // y-axis
-        drawLine(
-            color = Color.Gray,
-            start = Offset(x = adjustment, y = adjustment),
-            end = Offset(x = adjustment, y = canvasHeight - adjustment),
-            strokeWidth = strokeWidth
-        )
+            // y-axis
+            drawLine(
+                color = Color.Gray,
+                start = Offset(x = adjustment, y = adjustment),
+                end = Offset(x = adjustment, y = canvasHeight - adjustment),
+                strokeWidth = strokeWidth
+            )
 
-        if (user == 0) {
-            // coach
-            forceCurves
-                .entries
-                .sortedBy { it.key }
-                .forEach { (rowerNum, curveData) ->
-                    val curveColor = rowerColors[(rowerNum - 1).coerceAtLeast(0) % rowerColors.size]
-                    updateSingleCurve(
-                        data = forceCurves[rowerNum].orEmpty(),
-                        path = path,
-                        canvasWidth = canvasWidth,
-                        canvasHeight = canvasHeight,
-                        maxX = 40f,
-                        minX = -70f,
-                        maxY = 500f,
-                        minY = 0f,
-                        adjustment = adjustment
+            if (user == 0) {
+                // coach
+                forceCurves
+                    .entries
+                    .sortedBy { it.key }
+                    .forEach { (rowerNum, curveData) ->
+                        val curveColor =
+                            rowerColors[(rowerNum - 1).coerceAtLeast(0) % rowerColors.size]
+                        updateSingleCurve(
+                            data = curveData,
+                            path = path,
+                            color = curveColor,
+                            canvasWidth = canvasWidth,
+                            canvasHeight = canvasHeight,
+                            maxX = 40f,
+                            minX = -70f,
+                            maxY = 500f,
+                            minY = 0f,
+                            adjustment = adjustment
+                        )
+                    }
+            } else {
+                // rower
+                val curveColor = rowerColors[(user - 1).coerceAtLeast(0) % rowerColors.size]
+                updateSingleCurve(
+                    data = forceCurves[user].orEmpty(),
+                    path = path,
+                    color = curveColor,
+                    canvasWidth = canvasWidth,
+                    canvasHeight = canvasHeight,
+                    maxX = 40f,
+                    minX = -70f,
+                    maxY = 500f,
+                    minY = 0f,
+                    adjustment = adjustment
+                )
+            }
+        }
+
+        if (user == 0 && forceCurves.isNotEmpty()) {
+            Row(
+                modifier = Modifier
+                    .padding(12.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                forceCurves.keys.sorted().forEach { rowerNum ->
+                    val color = rowerColors[(rowerNum - 1).coerceAtLeast(0) % rowerColors.size]
+                    Text(
+                        text = "R$rowerNum",
+                        color = color,
+                        fontSize = 14.sp
                     )
                 }
-        } else {
-            // rower
-            val curveColor = rowerColors[(user - 1).coerceAtLeast(0) % rowerColors.size]
-            updateSingleCurve(
-                data = forceCurves[user].orEmpty(),
-                path = path,
-                canvasWidth = canvasWidth,
-                canvasHeight = canvasHeight,
-                maxX = 40f,
-                minX = -70f,
-                maxY = 500f,
-                minY = 0f,
-                adjustment = adjustment
-            )
-        }
-    }
-
-    if (user == 0 && forceCurves.isNotEmpty()) {
-        Row(
-            modifier = Modifier
-                .padding(12.dp),
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            forceCurves.keys.sorted().forEach { rowerNum ->
-                val color = rowerColors[(rowerNum - 1).coerceAtLeast(0) % rowerColors.size]
-                Text(
-                    text = "R$rowerNum",
-                    color = color,
-                    fontSize = 14.sp
-                )
             }
         }
     }
@@ -837,7 +843,7 @@ fun DrawScope.updateSingleCurve(
 @Composable
 fun RowingHorizontalDivider(modifier: Modifier = Modifier) {
     HorizontalDivider(
-        modifier = Modifier
+        modifier = modifier
             .fillMaxWidth()
             .padding(16.dp),
         thickness = 2.dp,
@@ -848,7 +854,7 @@ fun RowingHorizontalDivider(modifier: Modifier = Modifier) {
 @Composable
 fun RowingVerticalDivider(modifier: Modifier = Modifier) {
     VerticalDivider(
-        modifier = Modifier
+        modifier = modifier
             .fillMaxHeight()
             .padding(16.dp),
         thickness = 2.dp,
