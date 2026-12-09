@@ -183,6 +183,12 @@ fun MainApp(modifier: Modifier = Modifier) {
                 toggleOutingStatus = view::toggleOutingStatus,
                 onDeleteOuting = view::deleteOuting,
                 onSelectUser = view::setUser,
+                tareIMU = {
+                    view.sendMessage(context, "T")
+                },
+                tareSG = {
+                    view.sendMessage(context, "S")
+                },
             )
         } else {
             PortraitMode()
@@ -455,6 +461,8 @@ fun LandscapeMode(
     toggleOutingStatus: () -> Unit = {},
     onDeleteOuting: (Long) -> Unit = {},
     onSelectUser: (Int) -> Unit = {},
+    tareIMU: () -> Unit = {},
+    tareSG: () -> Unit = {},
 ) {
         var screen by rememberSaveable {
             mutableStateOf(NavScreen.HOME)
@@ -482,7 +490,9 @@ fun LandscapeMode(
                 isPaused = state.isPaused,
                 togglePause = togglePause,
                 onOuting = state.onOuting,
-                toggleOutingStatus = toggleOutingStatus
+                toggleOutingStatus = toggleOutingStatus,
+                tareIMU = tareIMU,
+                tareSG = tareSG,
             )
             NavScreen.COACH -> DataScreen(
                 forceCurves = state.forceCurves,
@@ -493,7 +503,9 @@ fun LandscapeMode(
                 isPaused = state.isPaused,
                 togglePause = togglePause,
                 onOuting = state.onOuting,
-                toggleOutingStatus = toggleOutingStatus
+                toggleOutingStatus = toggleOutingStatus,
+                tareIMU = tareIMU,
+                tareSG = tareSG,
             )
             NavScreen.HISTORY -> HistoryScreen(
                 outings = outings,
@@ -666,7 +678,9 @@ fun DataScreen(
     isPaused: Boolean = false,
     togglePause: () -> Unit = {},
     onOuting: Boolean = false,
-    toggleOutingStatus: () -> Unit = {}
+    toggleOutingStatus: () -> Unit = {},
+    tareIMU: () -> Unit = {},
+    tareSG: () -> Unit = {},
 ) {
     Row(
         modifier = modifier.fillMaxSize()
@@ -680,9 +694,55 @@ fun DataScreen(
         Column(
             modifier = Modifier.weight(1f)
         ) {
-            SingleValDisplay("Boat Speed", "%.2f".format(speed), Modifier.weight(1f))
+            Row(
+                modifier = Modifier.weight(1f).padding(8.dp)
+            ) {
+                SingleValDisplay("Boat Speed", "%.2f".format(speed), Modifier.weight(1f))
+                RowingVerticalDivider()
+                Button(
+                    modifier = Modifier
+                        .weight(0.5f)
+                        .fillMaxHeight()
+                        .fillMaxWidth(),
+                    onClick = tareIMU,
+                    shape = RoundedCornerShape(48.dp),
+                    contentPadding = PaddingValues(16.dp)
+                ) {
+                    Text(
+                        text = "Tare IMU",
+                        fontSize = 18.sp,
+                        lineHeight = 20.sp,
+                        textAlign = TextAlign.Center
+                    )
+                }
+            }
             RowingHorizontalDivider()
-            SingleValDisplay(name = "Distance(m)", data = "%.1f".format(distance), Modifier.weight(1f))
+            Row (
+                modifier = Modifier.weight(1f)
+            ) {
+                SingleValDisplay(
+                    name = "Distance(m)",
+                    data = "%.1f".format(distance),
+                    Modifier.weight(1f)
+                )
+                RowingVerticalDivider()
+                Button(
+                    modifier = Modifier
+                        .weight(0.5f)
+                        .fillMaxHeight()
+                        .fillMaxWidth(),
+                    onClick = tareSG,
+                    shape = RoundedCornerShape(48.dp),
+                    contentPadding = PaddingValues(16.dp)
+                ) {
+                    Text(
+                        text = "Tare Strain Gauges",
+                        fontSize = 18.sp,
+                        lineHeight = 20.sp,
+                        textAlign = TextAlign.Center
+                    )
+                }
+            }
             RowingHorizontalDivider()
             NavPanel(
                 modifier = Modifier.weight(1f),
@@ -942,11 +1002,12 @@ fun NavPanel(
     }
 }
 
-fun zeroAngle() {
+fun sendMessage(
+    message: String
+) {
     val port = 12345 // TODO
     val ip = "192.168.4.1"
 
-    val message = "T"
     val data = message.toByteArray()
     val packet = DatagramPacket(
         data,

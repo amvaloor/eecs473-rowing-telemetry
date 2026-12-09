@@ -1,5 +1,7 @@
 package com.rowing.telemetry
 
+import android.content.Context
+import android.net.NetworkCapabilities
 import android.util.Log
 import androidx.compose.ui.geometry.Offset
 import androidx.lifecycle.ViewModel
@@ -21,6 +23,8 @@ import org.json.JSONObject
 import org.osmdroid.util.GeoPoint
 import java.net.DatagramPacket
 import java.net.DatagramSocket
+import java.net.InetAddress
+import android.net.ConnectivityManager
 
 class TelemetryViewModel(
     private val outingDao: OutingDAO
@@ -320,6 +324,40 @@ class TelemetryViewModel(
     fun deleteOuting(outingId: Long) {
         viewModelScope.launch(Dispatchers.IO) {
             outingDao.deleteOutingById(outingId)
+        }
+    }
+
+    fun sendMessage(
+        context: Context,
+        message: String,
+        ip: String = "192.168.4.1",
+        port: Int = 12345
+    ) {
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val data = message.toByteArray(Charsets.UTF_8)
+                val packet = DatagramPacket(
+                    data,
+                    data.size,
+                    InetAddress.getByName(ip),
+                    port
+                )
+
+                DatagramSocket().use { sock ->
+                    val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+                    @Suppress("DEPRECATION")
+                    val wifiNetwork = cm.allNetworks.firstOrNull { network ->
+                        cm.getNetworkCapabilities(network)
+                            ?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true
+                    }
+                    wifiNetwork?.bindSocket(sock)
+
+                    sock.send(packet)
+                    Log.d("UDP_SEND", "Sent '$message' to $ip:$port")
+                }
+            } catch (e: Exception) {
+                Log.e("UDP_SEND", "Failed to send message: ${e.message}", e)
+            }
         }
     }
 }
