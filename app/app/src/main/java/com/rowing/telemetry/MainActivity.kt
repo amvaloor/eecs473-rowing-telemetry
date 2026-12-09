@@ -96,11 +96,13 @@ import android.annotation.SuppressLint
 import org.osmdroid.util.TileSystem
 import androidx.activity.compose.BackHandler
 import androidx.compose.material.icons.filled.History
+import androidx.lifecycle.ViewModelProvider
 import com.rowing.telemetry.data.history.OutingDAO
 import com.rowing.telemetry.data.history.OutingEntity
 import com.rowing.telemetry.data.history.OutingMetricsCalculator
 import com.rowing.telemetry.data.history.OutingSampleEntity
 import com.rowing.telemetry.data.history.RowingDatabase
+import com.rowing.telemetry.HistoryScreen
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.stateIn
@@ -113,8 +115,13 @@ data class TelemetryUiState(
     val onOuting: Boolean = false,
     val boatPosition: GeoPoint? = null,
     val phonePosition: GeoPoint? = null,
-    val outingPath: List<GeoPoint> = emptyList()
+    val outingPath: List<GeoPoint> = emptyList(),
+    val user: Int = 0, // 0 for coach, else rower number
 )
+enum class TelemetryChannel {
+    USB,
+    WIFI
+}
 class TelemetryViewModel(
     private val outingDao: OutingDAO
 ) : ViewModel() {
@@ -167,6 +174,25 @@ class TelemetryViewModel(
         state.update { it.copy(phonePosition = geoPoint) }
     }
 
+    fun ingestTelemetryJson(jString: String, channel: TelemetryChannel) {
+        val current = state.value
+        if (current.isPaused) return
+
+        val allowed = if (current.user == 0) {
+            channel == TelemetryChannel.USB
+        } else {
+            channel == TelemetryChannel.WIFI
+        }
+
+        if (allowed) {
+            parseData(jString)
+        }
+    }
+    
+    fun setUser(source: Int) {
+        state.update { it.copy(user = source) }
+    }
+
     private fun startListening() {
         viewModelScope.launch(Dispatchers.IO) {
             try {
@@ -182,7 +208,7 @@ class TelemetryViewModel(
                     if (!state.value.isPaused) {
                         val jString = String(packet.data, 0, packet.length)
                         Log.d("UDP", "Received raw packet: $jString")
-                        parseData(jString)
+                        ingestTelemetryJson(jString, TelemetryChannel.WIFI)
                     }
                 }
             } catch (e: Exception) {
@@ -370,8 +396,38 @@ fun MainApp(modifier: Modifier = Modifier) {
     val config = LocalConfiguration.current
     val isLandscape = config.orientation == Configuration.ORIENTATION_LANDSCAPE
     var isMap by rememberSaveable { mutableStateOf(false) }
-    val view: TelemetryViewModel = viewModel()
+
+    val context = LocalContext.current
+    val outingDao = remember {
+        RowingDatabase.getInstance(context.applicationContext).outingDao()
+    }
+    val view: TelemetryViewModel = viewModel(
+        factory = object : ViewModelProvider.Factory {
+            @Suppress("UNCHECKED_CAST")
+            override fun <T : ViewModel> create(modelClass : Class<T>): T {
+                return TelemetryViewModel(outingDao) as T
+            }
+        }
+    )
+
+    val coroutineScope = rememberCoroutineScope()
+    DisposableEffect(context, view) {
+        val serialReader = UsbSerialTelemetryReader(
+            context = context,
+            scope = coroutineScope,
+            baudRate = 115200,
+            onJsonLine = { line ->
+                view.ingestTelemetryJson(line, TelemetryChannel.USB)
+            }
+        )
+        serialReader.start()
+        onDispose {
+            serialReader.stop()
+        }
+    }
+
     val state by view.readOnlyState.collectAsState()
+    val outings by view.outings.collectAsState()
 
     PhoneLocationTracker(
         onOuting = state.onOuting,
@@ -397,9 +453,11 @@ fun MainApp(modifier: Modifier = Modifier) {
             LandscapeMode(
                 modifier = modifier,
                 state = state,
+                outings = outings,
                 toggleMap = { isMap = true },
                 togglePause = view::togglePause,
-                toggleOutingStatus = view::toggleOutingStatus
+                toggleOutingStatus = view::toggleOutingStatus,
+                onDeleteOuting = view::deleteOuting
             )
         } else {
             PortraitMode()
@@ -657,7 +715,7 @@ fun PortraitMode() {
             )
         }
 }
-enum class NavScreen { HOME, ROWER, COACH }
+enum class NavScreen { HOME, ROWER, COACH, HISTORY }
 
 @Preview(
     showBackground = true,
@@ -667,9 +725,11 @@ enum class NavScreen { HOME, ROWER, COACH }
 fun LandscapeMode(
     modifier: Modifier = Modifier,
     state: TelemetryUiState = TelemetryUiState(),
+    outings: List<OutingEntity> = emptyList(),
     toggleMap: () -> Unit = {},
     togglePause: () -> Unit = {},
     toggleOutingStatus: () -> Unit = {},
+    onDeleteOuting: (Long) -> Unit = {},
 ) {
         var screen by rememberSaveable() {
             mutableStateOf(NavScreen.HOME)
@@ -683,7 +743,8 @@ fun LandscapeMode(
             NavScreen.HOME -> {
                 HomeScreen(
                     navigator = { target -> screen = target },
-                    toggleMap = toggleMap
+                    toggleMap = toggleMap,
+                    toggleHistory = { screen = NavScreen.HISTORY }
                 )
             }
             NavScreen.ROWER -> DataScreen(
@@ -706,6 +767,12 @@ fun LandscapeMode(
                 onOuting = state.onOuting,
                 toggleOutingStatus = toggleOutingStatus
             ) // TODO
+            NavScreen.HISTORY -> HistoryScreen(
+                outings = outings,
+                onDeleteOuting = onDeleteOuting,
+                onBackToHome = { screen = NavScreen.HOME },
+                modifier = modifier
+            )
         }
 }
 
@@ -714,6 +781,7 @@ fun HomeScreen(
     modifier: Modifier = Modifier,
     navigator: (NavScreen) -> Unit,
     toggleMap: () -> Unit = {},
+    toggleHistory: () -> Unit = {}
 ) {
     Column(
         modifier = Modifier.fillMaxSize()
@@ -796,7 +864,7 @@ fun HomeScreen(
             }
             RowingVerticalDivider()
             IconButton(
-                onClick = {}, // TODO
+                onClick = toggleHistory,
                 modifier = Modifier
                     .weight(0.5f)
                     .fillMaxHeight(),

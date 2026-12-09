@@ -7,7 +7,7 @@ import androidx.room.RoomDatabase
 
 @Database(
     entities = [OutingEntity::class, OutingSampleEntity::class],
-    version = 1,
+    version = 2,
     exportSchema = false
 )
 abstract class RowingDatabase : RoomDatabase() {
@@ -24,7 +24,10 @@ abstract class RowingDatabase : RoomDatabase() {
                     context.applicationContext,
                     RowingDatabase::class.java,
                     "rowing_telemetry.db"
-                ).build().also { INSTANCE = it }
+                )
+                    .fallbackToDestructiveMigration(dropAllTables = true)
+                    .build()
+                    .also { INSTANCE = it }
             }
         }
     }
