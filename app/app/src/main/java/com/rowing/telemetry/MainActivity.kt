@@ -44,19 +44,11 @@ import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.lifecycle.ViewModel
-import androidx.lifecycle.viewModelScope
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.isActive
-import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.launch
-import org.json.JSONObject
 import java.net.DatagramPacket
 import java.net.DatagramSocket
 import androidx.compose.runtime.collectAsState
 import java.net.InetAddress
 import androidx.lifecycle.viewmodel.compose.viewModel
-import android.util.Log
 import android.view.WindowManager
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.material.icons.filled.Map
@@ -72,7 +64,6 @@ import org.osmdroid.tileprovider.tilesource.TileSourceFactory
 import org.osmdroid.util.GeoPoint
 import org.osmdroid.views.MapView
 import org.osmdroid.views.overlay.Marker
-import kotlinx.coroutines.flow.update
 import android.Manifest
 import android.content.pm.PackageManager
 import android.os.Looper
@@ -96,279 +87,12 @@ import android.annotation.SuppressLint
 import org.osmdroid.util.TileSystem
 import androidx.activity.compose.BackHandler
 import androidx.compose.material.icons.filled.History
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.TextButton
 import androidx.lifecycle.ViewModelProvider
-import com.rowing.telemetry.data.history.OutingDAO
 import com.rowing.telemetry.data.history.OutingEntity
-import com.rowing.telemetry.data.history.OutingMetricsCalculator
-import com.rowing.telemetry.data.history.OutingSampleEntity
 import com.rowing.telemetry.data.history.RowingDatabase
-import com.rowing.telemetry.HistoryScreen
-import kotlinx.coroutines.flow.SharingStarted
-import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.stateIn
 
-data class TelemetryUiState(
-    val forceCurveData: List<Offset> = emptyList(),
-    val distance: Float = 0f,
-    val speed: Float = 0f,
-    val isPaused: Boolean = false,
-    val onOuting: Boolean = false,
-    val boatPosition: GeoPoint? = null,
-    val phonePosition: GeoPoint? = null,
-    val outingPath: List<GeoPoint> = emptyList(),
-    val user: Int = 0, // 0 for coach, else rower number
-)
-enum class TelemetryChannel {
-    USB,
-    WIFI
-}
-class TelemetryViewModel(
-    private val outingDao: OutingDAO
-) : ViewModel() {
-    private val state = MutableStateFlow(TelemetryUiState())
-    val readOnlyState = state.asStateFlow()
-
-    private val recordingLock = Any()
-    private val recordingSamples = mutableListOf<OutingSampleEntity>()
-    private var outingStartTimeMillis: Long? = null
-    private var outingStartDistanceMeters: Float = 0f
-
-    init {
-        startListening()
-    }
-
-    fun togglePause() {
-        state.update { it.copy(isPaused = !it.isPaused)}
-    }
-
-    fun toggleOutingStatus() {
-        var stoppedOutingSnapshot: TelemetryUiState? = null
-
-        state.update { current ->
-            val startingNewOuting = !current.onOuting
-            if (!startingNewOuting && current.onOuting) {
-                stoppedOutingSnapshot = current
-            }
-            current.copy(
-                onOuting = startingNewOuting,
-                distance = if (startingNewOuting) 0.0f else current.distance,
-                outingPath = if (startingNewOuting) emptyList() else current.outingPath
-            )
-        }
-
-        stoppedOutingSnapshot?.let { stopped ->
-            onTelemetrySample(
-                onOuting = false,
-                timestampMillis = System.currentTimeMillis(),
-                force = 0f,
-                angle = 0f,
-                speedMps = 0f,
-                totalDistanceMeters = stopped.distance,
-                lat = stopped.boatPosition?.latitude,
-                lon = stopped.boatPosition?.longitude
-            )
-        }
-    }
-
-    fun updatePhonePosition(geoPoint: GeoPoint) {
-        state.update { it.copy(phonePosition = geoPoint) }
-    }
-
-    fun ingestTelemetryJson(jString: String, channel: TelemetryChannel) {
-        val current = state.value
-        if (current.isPaused) return
-
-        val allowed = if (current.user == 0) {
-            channel == TelemetryChannel.USB
-        } else {
-            channel == TelemetryChannel.WIFI
-        }
-
-        if (allowed) {
-            parseData(jString)
-        }
-    }
-    
-    fun setUser(source: Int) {
-        state.update { it.copy(user = source) }
-    }
-
-    private fun startListening() {
-        viewModelScope.launch(Dispatchers.IO) {
-            try {
-                val port = 12345
-                val socket = DatagramSocket(port)
-                val buffer = ByteArray(1024)
-
-                Log.d("UDP", "Socket opened, waiting for packets...")
-                while (isActive) {
-                    val packet = DatagramPacket(buffer, buffer.size)
-                    socket.receive(packet)
-
-                    if (!state.value.isPaused) {
-                        val jString = String(packet.data, 0, packet.length)
-                        Log.d("UDP", "Received raw packet: $jString")
-                        ingestTelemetryJson(jString, TelemetryChannel.WIFI)
-                    }
-                }
-            } catch (e: Exception) {
-                e.printStackTrace()
-            }
-        }
-    }
-
-    private fun parseData(jString: String) {
-        try {
-            val json = JSONObject(jString)
-            val force = json.getDouble("force").toFloat()
-            val angle = json.getDouble("angle").toFloat()
-            val spd = json.getDouble("speed").toFloat()
-            val lat = json.getDouble("latitude")
-            val lon = json.getDouble("longitude")
-            // TODO
-
-            val newPoint = Offset(angle, force)
-            val isValidGPS = lat != 0.0 || lon != 0.0
-            val newPos = if (isValidGPS) GeoPoint(lat, lon) else null
-
-            state.update { currentState ->
-                val updatedForceCurveData = currentState.forceCurveData.toMutableList()
-                if (updatedForceCurveData.isNotEmpty() && angle < updatedForceCurveData.last().x) {
-                    updatedForceCurveData.clear()
-                }
-                updatedForceCurveData.add(newPoint)
-                if (updatedForceCurveData.size > 1000) updatedForceCurveData.removeAt(0)
-
-                val lastPoint = currentState.outingPath.lastOrNull()
-                val updatedOutingPath = if (
-                    newPos != null &&
-                    currentState.onOuting &&
-                    !currentState.isPaused &&
-                    (lastPoint == null || lastPoint.distanceToAsDouble(newPos) >= 3.0)
-                ) {
-                    currentState.outingPath + newPos
-                } else {
-                    currentState.outingPath
-                }
-
-                var dist = currentState.distance
-                if (
-                    newPos != null &&
-                    currentState.onOuting &&
-                    !currentState.isPaused &&
-                    lastPoint != null &&
-                    (lastPoint.distanceToAsDouble(newPos) >= 3.0)
-                ) {
-                    dist += lastPoint.distanceToAsDouble(newPos).toFloat()
-                }
-
-                currentState.copy(
-                    forceCurveData = updatedForceCurveData,
-                    distance = dist,
-                    speed = spd,
-                    boatPosition = newPos ?: currentState.boatPosition,
-                    outingPath = updatedOutingPath,
-                )
-            }
-
-            val latest = state.value
-            onTelemetrySample(
-                onOuting = latest.onOuting && !latest.isPaused,
-                timestampMillis = System.currentTimeMillis(),
-                force = force,
-                angle = angle,
-                speedMps = spd,
-                totalDistanceMeters = latest.distance,
-                lat = newPos?.latitude,
-                lon = newPos?.longitude
-            )
-        } catch (e: Exception) {
-            Log.e("UDP", "Failed to parse JSON", e)
-            e.printStackTrace()
-        }
-    }
-
-
-    val outings: StateFlow<List<OutingEntity>> = outingDao.observeOutings()
-        .stateIn(
-            scope = viewModelScope,
-            started = SharingStarted.WhileSubscribed(5_000),
-            initialValue = emptyList()
-        )
-
-    fun onTelemetrySample(
-        onOuting: Boolean,
-        timestampMillis: Long,
-        force: Float,
-        angle: Float,
-        speedMps: Float,
-        totalDistanceMeters: Float,
-        lat: Double?,
-        lon: Double?
-    ) {
-        var completedBatch: Triple<Long, Long, List<OutingSampleEntity>>? = null
-        var finalDistance = 0f
-
-        synchronized(recordingLock) {
-            if (onOuting) {
-                if (outingStartTimeMillis == null) {
-                    outingStartTimeMillis = timestampMillis
-                    outingStartDistanceMeters = totalDistanceMeters
-                    recordingSamples.clear()
-                }
-                recordingSamples.add(
-                    OutingSampleEntity(
-                        outingId = 0L,
-                        timestampMillis = timestampMillis,
-                        force = force,
-                        angle = angle,
-                        speedMps = speedMps,
-                        distanceMeters = totalDistanceMeters,
-                        lat = lat,
-                        lon = lon
-                    )
-                )
-            } else if (outingStartTimeMillis != null) {
-                val startMs = outingStartTimeMillis!!
-                val endMs = timestampMillis.coerceAtLeast(startMs)
-                finalDistance = (totalDistanceMeters - outingStartDistanceMeters).coerceAtLeast(0f)
-                completedBatch = Triple(startMs, endMs, recordingSamples.toList())
-                outingStartTimeMillis = null
-                outingStartDistanceMeters = 0f
-                recordingSamples.clear()
-            }
-        }
-
-        completedBatch?.let { (startMs, endMs, samplesSnapshot) ->
-            viewModelScope.launch(Dispatchers.IO) {
-                val metrics = OutingMetricsCalculator.calculate(
-                    samples = samplesSnapshot,
-                    startTimeMillis = startMs,
-                    endTimeMillis = endMs,
-                    totalDistanceMeters = finalDistance
-                )
-                val outing = OutingEntity(
-                    startTimeMillis = startMs,
-                    endTimeMillis = endMs,
-                    durationMillis = metrics.durationMillis,
-                    distanceMeters = metrics.distanceMeters,
-                    peakForce = metrics.peakForce,
-                    avgSplitSecPer500m = metrics.avgSplitSecPer500m,
-                    avgSPM = metrics.avgSPM,
-                    avgCatchAngle = metrics.avgCatchAngle,
-                    avgReleaseAngle = metrics.avgReleaseAngle
-                )
-                outingDao.insertOutingWithSamples(outing, samplesSnapshot)
-            }
-        }
-    }
-
-    fun deleteOuting(outingId: Long) {
-        viewModelScope.launch(Dispatchers.IO) {
-            outingDao.deleteOutingById(outingId)
-        }
-    }
-}
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -457,7 +181,8 @@ fun MainApp(modifier: Modifier = Modifier) {
                 toggleMap = { isMap = true },
                 togglePause = view::togglePause,
                 toggleOutingStatus = view::toggleOutingStatus,
-                onDeleteOuting = view::deleteOuting
+                onDeleteOuting = view::deleteOuting,
+                onSelectUser = view::setUser,
             )
         } else {
             PortraitMode()
@@ -715,7 +440,6 @@ fun PortraitMode() {
             )
         }
 }
-enum class NavScreen { HOME, ROWER, COACH, HISTORY }
 
 @Preview(
     showBackground = true,
@@ -730,6 +454,7 @@ fun LandscapeMode(
     togglePause: () -> Unit = {},
     toggleOutingStatus: () -> Unit = {},
     onDeleteOuting: (Long) -> Unit = {},
+    onSelectUser: (Int) -> Unit = {},
 ) {
         var screen by rememberSaveable() {
             mutableStateOf(NavScreen.HOME)
@@ -744,11 +469,13 @@ fun LandscapeMode(
                 HomeScreen(
                     navigator = { target -> screen = target },
                     toggleMap = toggleMap,
-                    toggleHistory = { screen = NavScreen.HISTORY }
+                    toggleHistory = { screen = NavScreen.HISTORY },
+                    setUser = onSelectUser,
                 )
             }
             NavScreen.ROWER -> DataScreen(
-                forceAngleData = state.forceCurveData,
+                forceCurves = state.forceCurves,
+                user = state.user,
                 distance = state.distance,
                 speed = state.speed,
                 goToHome = { screen = NavScreen.HOME },
@@ -756,9 +483,10 @@ fun LandscapeMode(
                 togglePause = togglePause,
                 onOuting = state.onOuting,
                 toggleOutingStatus = toggleOutingStatus
-            ) // TODO
+            )
             NavScreen.COACH -> DataScreen(
-                forceAngleData = state.forceCurveData,
+                forceCurves = state.forceCurves,
+                user = state.user,
                 distance = state.distance,
                 speed = state.speed,
                 goToHome = { screen = NavScreen.HOME },
@@ -766,7 +494,7 @@ fun LandscapeMode(
                 togglePause = togglePause,
                 onOuting = state.onOuting,
                 toggleOutingStatus = toggleOutingStatus
-            ) // TODO
+            )
             NavScreen.HISTORY -> HistoryScreen(
                 outings = outings,
                 onDeleteOuting = onDeleteOuting,
@@ -781,8 +509,48 @@ fun HomeScreen(
     modifier: Modifier = Modifier,
     navigator: (NavScreen) -> Unit,
     toggleMap: () -> Unit = {},
-    toggleHistory: () -> Unit = {}
+    toggleHistory: () -> Unit = {},
+    setUser: (Int) -> Unit = {}
 ) {
+    var showRowerDialog by rememberSaveable { mutableStateOf(false) }
+
+    if (showRowerDialog) {
+        AlertDialog(
+            onDismissRequest = { showRowerDialog = false },
+            title = { Text("Select Rower Number") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    for (row in 0..1) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            for (col in 1..4) {
+                                val seat = row * 4 + col
+                                Button(
+                                    onClick = {
+                                        setUser(seat)
+                                        showRowerDialog = false
+                                        navigator(NavScreen.ROWER)
+                                    },
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    Text(text = "$seat", fontSize = 20.sp)
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {},
+            dismissButton = {
+                TextButton(onClick = { showRowerDialog = false }) {
+                    Text("Cancel")
+                }
+            }
+        )
+    }
+
     Column(
         modifier = Modifier.fillMaxSize()
     ) {
@@ -815,6 +583,7 @@ fun HomeScreen(
                         .fillMaxHeight()
                         .fillMaxWidth(),
                     onClick = {
+                        setUser(1)
                         navigator(NavScreen.ROWER)
                     },
                     shape = RoundedCornerShape(48.dp),
@@ -833,6 +602,7 @@ fun HomeScreen(
                         .fillMaxHeight()
                         .fillMaxWidth(),
                     onClick = {
+                        setUser(0)
                         navigator(NavScreen.COACH)
                     },
                     shape = RoundedCornerShape(48.dp),
@@ -889,7 +659,8 @@ fun HomeScreen(
 @Composable
 fun DataScreen(
     modifier: Modifier = Modifier,
-    forceAngleData: List<Offset> = emptyList(),
+    forceCurves: Map<Int, List<Offset>> = emptyMap(),
+    user: Int = 0,
     distance: Float = 0.0f,
     speed: Float = 0.0f,
     goToHome: () -> Unit = {},
@@ -901,18 +672,18 @@ fun DataScreen(
     Row(
         modifier = modifier.fillMaxSize()
     ) {
-        //ForceCurve(rowers)
         ForceCurve(
-            forceAngleData = forceAngleData,
+            forceCurves = forceCurves,
+            user = user,
             modifier = Modifier.weight(1f)
         )
         RowingVerticalDivider()
         Column(
             modifier = Modifier.weight(1f)
         ) {
-            SingleValDisplay("Boat Speed", speed.toString(), Modifier.weight(1f))
+            SingleValDisplay("Boat Speed", "%.2f".format(speed), Modifier.weight(1f))
             RowingHorizontalDivider()
-            SingleValDisplay(name = "Distance(m)", data = distance.toString(), Modifier.weight(1f))
+            SingleValDisplay(name = "Distance(m)", data = "%.1f".format(distance), Modifier.weight(1f))
             RowingHorizontalDivider()
             NavPanel(
                 modifier = Modifier.weight(1f),
@@ -925,10 +696,20 @@ fun DataScreen(
         }
     }
 }
-
+val rowerColors = listOf(
+    Color.Blue,
+    Color.Red,
+    Color.Yellow,
+    Color.Green,
+    Color.Cyan,
+    Color.Magenta,
+    Color.LightGray,
+    Color.DarkGray,
+)
 @Composable
 fun ForceCurve(
-    forceAngleData: List<Offset>,
+    forceCurves: Map<Int, List<Offset>> = emptyMap(),
+    user: Int,
     modifier: Modifier = Modifier
 ) {
     val path = remember { Path() }
@@ -957,18 +738,57 @@ fun ForceCurve(
             strokeWidth = strokeWidth
         )
 
-        // if (telemetryData.size < 2) return@Canvas
-        updateSingleCurve(
-            data = forceAngleData,
-            path = path,
-            canvasWidth = canvasWidth,
-            canvasHeight = canvasHeight,
-            maxX = 40f,
-            minX = -70f,
-            maxY = 500f,
-            minY = 0f,
-            adjustment = adjustment
-        )
+        if (user == 0) {
+            // coach
+            forceCurves
+                .entries
+                .sortedBy { it.key }
+                .forEach { (rowerNum, curveData) ->
+                    val curveColor = rowerColors[(rowerNum - 1).coerceAtLeast(0) % rowerColors.size]
+                    updateSingleCurve(
+                        data = forceCurves[rowerNum].orEmpty(),
+                        path = path,
+                        canvasWidth = canvasWidth,
+                        canvasHeight = canvasHeight,
+                        maxX = 40f,
+                        minX = -70f,
+                        maxY = 500f,
+                        minY = 0f,
+                        adjustment = adjustment
+                    )
+                }
+        } else {
+            // rower
+            val curveColor = rowerColors[(user - 1).coerceAtLeast(0) % rowerColors.size]
+            updateSingleCurve(
+                data = forceCurves[user].orEmpty(),
+                path = path,
+                canvasWidth = canvasWidth,
+                canvasHeight = canvasHeight,
+                maxX = 40f,
+                minX = -70f,
+                maxY = 500f,
+                minY = 0f,
+                adjustment = adjustment
+            )
+        }
+    }
+
+    if (user == 0 && forceCurves.isNotEmpty()) {
+        Row(
+            modifier = Modifier
+                .padding(12.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            forceCurves.keys.sorted().forEach { rowerNum ->
+                val color = rowerColors[(rowerNum - 1).coerceAtLeast(0) % rowerColors.size]
+                Text(
+                    text = "R$rowerNum",
+                    color = color,
+                    fontSize = 14.sp
+                )
+            }
+        }
     }
 }
 
