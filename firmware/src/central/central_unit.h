@@ -1,18 +1,25 @@
 // central_unit.h
 #pragma once
-
-#include "rowing_espnow.h"
 #include "rowing_softap.h"
 #include <WiFiUdp.h>
 #include <cstdint>
 #include <string>
+
 namespace Rowing {
+
+constexpr size_t MAX_ROWERS = 8;
+
+struct OarTelemetry {
+  float force = 0.0f;
+  float angle = 0.0f;
+};
+
 class CentralUnit {
 private:
-  //ESP_NOW esp;
   SoftAP ap;
   WiFiUDP udp;
-  uint8_t channel;
+  uint8_t channel = 1;
+  int imu_tare = 0;
 
 public:
   /**
@@ -27,8 +34,6 @@ public:
 
   /**
    * @brief Begin hosting wifi network if needed and processing data
-   *
-   * @param channel Wifi channel to use
    *
    * @return True if success
    */
@@ -54,43 +59,62 @@ public:
   bool send_packet();
 
   /**
-   * @brief Get most recent packet from a specified oar unit
+   * @brief Get most recent telemetry from a specified oar unit (1-based seat
+   * ID)
    *
-   * @param node_id The identification of the node from which to check the
-   * packet
-   * @param p The packet into which the collected data should be stored
+   * @param node_id Seat number (1..8)
+   * @param p Output struct receiving latest telemetry
    *
-   * @return True if success
+   * @return True if seat has fresh data
    */
-  bool get_packet(int node_id, Packet &p);
+  bool get_packet(int node_id, OarTelemetry &p);
 
   /**
-   * @brief Get packets from all oar units
+   * @brief Get telemetry slots for up to `size` oar units
    *
-   * @param ps The array into which the data should be copied
-   * @param size Number of elements ps can hold
+   * @param ps Array receiving telemetry entries
+   * @param size Number of elements `ps` can hold
    *
    * @return True if success
    */
-  bool get_all_packets(Packet *ps, uint32_t size);
+  bool get_all_packets(OarTelemetry *ps, uint32_t size);
 
   /**
    * @brief Registers a coach unit
    *
-   * @param mac_addr The MAC address of the coach unit in the form of an array
+   * @param mac_addr 6-byte MAC address of the coach unit
    *
    * @return True if success
    */
   bool register_coach(const uint8_t *mac_addr);
 
   /**
-   * @brief Registers an oar unit
+   * @brief Registers an oar unit (up to MAX_ROWERS)
    *
-   * @param mac_addr The MAC address of the oar unit in the form of an array
+   * @param mac_addr 6-byte MAC address of the oar unit
    *
    * @return True if success
    */
   bool register_oar(const uint8_t *mac_addr);
+
+  /**
+   * @brief Find registered seat index (0..MAX_ROWERS-1) for a MAC address
+   *
+   * @param mac_addr 6-byte MAC address
+   *
+   * @return Seat index 0..7, or -1 if unrecognized
+   */
+  int find_oar_index(const uint8_t *mac_addr) const;
+
+  /**
+   * @brief Store incoming telemetry for a registered oar MAC address
+   *
+   * @param mac_addr 6-byte MAC address of the sender
+   * @param p Latest oar telemetry
+   *
+   * @return True if MAC is registered and stored
+   */
+  bool ingest_oar_packet(const uint8_t *mac_addr, const OarTelemetry &p);
 
   /**
    * @brief Gets the channel used to host the network
@@ -115,7 +139,11 @@ public:
 
   int rower_data_receive(char *msg, int msg_len);
 
-  bool rower_data_send(float force, float angle, float dist, float speed,
-                       double lat, double lon);
+  bool rower_data_send(float force, float angle, double lat, double lon);
+
+  bool rower_data_send(const float angles[MAX_ROWERS],
+                       const float forces[MAX_ROWERS],
+                       const bool active[MAX_ROWERS], double lat, double lon);
 };
+
 } // namespace Rowing

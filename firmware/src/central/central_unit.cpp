@@ -1,58 +1,264 @@
-#pragma once
 #include "central_unit.h"
 #include "IPAddress.h"
 #include "rowing_softap.h"
+#include <Arduino.h>
+#include <WiFi.h>
 #include <cstdio>
+#include <cstring>
+#include <esp_now.h>
+
+namespace {
+constexpr uint8_t DEFAULT_WIFI_CHANNEL = 1;
+constexpr uint16_t TELEMETRY_UDP_PORT = 12345;
+constexpr size_t MAX_OAR_NODES = 8;
+constexpr unsigned long PACKET_STALE_MS = 1000;
+
+bool isValidMac(const uint8_t *mac) {
+  if (mac == nullptr) {
+    return false;
+  }
+  uint8_t orAll = 0;
+  uint8_t andAll = 0xFF;
+  for (int i = 0; i < 6; i++) {
+    orAll |= mac[i];
+    andAll &= mac[i];
+  }
+  return (orAll != 0x00) && (andAll != 0xFF);
+}
+
+bool macEquals(const uint8_t *a, const uint8_t *b) {
+  return (a != nullptr) && (b != nullptr) && (memcmp(a, b, 6) == 0);
+}
+} // namespace
 
 namespace Rowing {
+
+struct RegisteredPeer {
+  bool registered = false;
+  uint8_t mac[6] = {0};
+};
+
+struct SeatSlot {
+  bool hasPacket = false;
+  unsigned long updatedMs = 0;
+  OarTelemetry telemetry{};
+};
+
+static RegisteredPeer s_oarPeers[MAX_OAR_NODES];
+static RegisteredPeer s_coachPeer;
+static SeatSlot s_seatSlots[MAX_OAR_NODES];
+static uint8_t s_channel = DEFAULT_WIFI_CHANNEL;
+static bool s_active = false;
+
 CentralUnit::CentralUnit(const char *ap_ssid, const char *ap_pwd)
     : ap(ap_ssid, ap_pwd) {}
 
 bool CentralUnit::begin() {
-  ap.begin(1);
-  return udp.begin(12345); // TODO
+  s_channel = DEFAULT_WIFI_CHANNEL;
+  if (!ap.begin(s_channel)) {
+    s_active = false;
+    return false;
+  }
+
+  if (!udp.begin(TELEMETRY_UDP_PORT)) {
+    s_active = false;
+    return false;
+  }
+
+  s_active = true;
+  return true;
 }
 
-bool CentralUnit::stop() {}
+bool CentralUnit::stop() {
+  udp.stop();
+  WiFi.softAPdisconnect(true);
+  s_active = false;
+  return true;
+}
 
-void CentralUnit::process() {}
+void CentralUnit::process() {
+  if (!s_active) {
+    return;
+  }
 
-bool CentralUnit::send_packet() {}
+  unsigned long now = millis();
+  for (size_t i = 0; i < MAX_OAR_NODES; i++) {
+    if (s_seatSlots[i].hasPacket &&
+        (now - s_seatSlots[i].updatedMs > PACKET_STALE_MS)) {
+      s_seatSlots[i].hasPacket = false;
+    }
+  }
+}
 
-bool CentralUnit::get_packet(int node_id, Packet &p) {}
+bool CentralUnit::send_packet() { return s_active; }
 
-bool CentralUnit::get_all_packets(Packet *ps, uint32_t size) {}
+bool CentralUnit::get_packet(int node_id, OarTelemetry &p) {
+  int idx = node_id - 1;
+  if (idx < 0 || idx >= static_cast<int>(MAX_OAR_NODES)) {
+    return false;
+  }
+  if (!s_seatSlots[idx].hasPacket) {
+    return false;
+  }
 
-bool CentralUnit::register_coach(const uint8_t *mac_addr) {}
+  p = s_seatSlots[idx].telemetry;
+  return true;
+}
 
-bool CentralUnit::register_oar(const uint8_t *mac_addr) {}
+bool CentralUnit::get_all_packets(OarTelemetry *ps, uint32_t size) {
+  if (ps == nullptr || size == 0) {
+    return false;
+  }
 
-uint8_t CentralUnit::get_chan() const {}
+  uint32_t count =
+      (size < MAX_OAR_NODES) ? size : static_cast<uint32_t>(MAX_OAR_NODES);
+  for (uint32_t i = 0; i < count; i++) {
+    if (s_seatSlots[i].hasPacket) {
+      ps[i] = s_seatSlots[i].telemetry;
+    } else {
+      memset(&ps[i], 0, sizeof(OarTelemetry));
+    }
+  }
+  return true;
+}
 
-bool CentralUnit::is_active() const {}
+bool CentralUnit::register_coach(const uint8_t *mac_addr) {
+  if (!isValidMac(mac_addr)) {
+    return false;
+  }
+  memcpy(s_coachPeer.mac, mac_addr, 6);
+  s_coachPeer.registered = true;
+  return true;
+}
 
-uint8_t CentralUnit::get_client_count() const {}
+bool CentralUnit::register_oar(const uint8_t *mac_addr) {
+  if (!isValidMac(mac_addr)) {
+    return false;
+  }
+
+  for (size_t i = 0; i < MAX_OAR_NODES; i++) {
+    if (s_oarPeers[i].registered && macEquals(s_oarPeers[i].mac, mac_addr)) {
+      return true;
+    }
+  }
+
+  for (size_t i = 0; i < MAX_OAR_NODES; i++) {
+    if (!s_oarPeers[i].registered) {
+      memcpy(s_oarPeers[i].mac, mac_addr, 6);
+      s_oarPeers[i].registered = true;
+      return true;
+    }
+  }
+
+  return false;
+}
+
+int CentralUnit::find_oar_index(const uint8_t *mac_addr) const {
+  if (!isValidMac(mac_addr)) {
+    return -1;
+  }
+
+  for (size_t i = 0; i < MAX_OAR_NODES; i++) {
+    if (s_oarPeers[i].registered && macEquals(s_oarPeers[i].mac, mac_addr)) {
+      return static_cast<int>(i);
+    }
+  }
+  return -1;
+}
+
+bool CentralUnit::ingest_oar_packet(const uint8_t *mac_addr,
+                                    const OarTelemetry &p) {
+  int idx = find_oar_index(mac_addr);
+  if (idx < 0) {
+    return false;
+  }
+
+  s_seatSlots[idx].telemetry = p;
+  s_seatSlots[idx].updatedMs = millis();
+  s_seatSlots[idx].hasPacket = true;
+  return true;
+}
+
+uint8_t CentralUnit::get_chan() const {
+  int ch = WiFi.channel();
+  return (ch > 0) ? static_cast<uint8_t>(ch) : s_channel;
+}
+
+bool CentralUnit::is_active() const { return s_active; }
+
+uint8_t CentralUnit::get_client_count() const {
+  return static_cast<uint8_t>(WiFi.softAPgetStationNum());
+}
 
 int CentralUnit::rower_data_receive(char *msg, int msg_len) {
+  if (msg == nullptr || msg_len <= 0) {
+    return 0;
+  }
+
   int udp_size = udp.parsePacket();
-  if (udp_size) {
-    return udp.read(msg, msg_len);
+  if (udp_size > 0) {
+    int toRead = (udp_size < msg_len - 1) ? udp_size : (msg_len - 1);
+    int bytesRead = udp.read(msg, toRead);
+    if (bytesRead > 0) {
+      msg[bytesRead] = '\0';
+    }
+    return bytesRead;
   }
   return 0;
 }
 
-bool CentralUnit::rower_data_send(float force, float angle, float dist,
-                                  float speed, double lat, double lon) {
-  udp.beginPacket(IPAddress(255, 255, 255, 255), 12345);
+bool CentralUnit::rower_data_send(const float angles[MAX_ROWERS],
+                                  const float forces[MAX_ROWERS],
+                                  const bool active[MAX_ROWERS], double lat,
+                                  double lon) {
+  if (!s_active || angles == nullptr || forces == nullptr ||
+      active == nullptr) {
+    return false;
+  }
+  if (!s_coachPeer.registered) {
+    return false;
+  }
 
-  char jsonbuf[512];
-  snprintf(jsonbuf, 128,
-           "{\"angle\":%.2f, \"force\":%.2f, \"distance\":%.2f, "
-           "\"speed\":%.2f, \"latitude\":%.4f, \"longitude\":%.4f}",
-           angle, force, dist, speed, lat, lon);
+  char jsonbuf[256];
+  size_t pos = 0;
 
-  udp.print(jsonbuf);
-  udp.endPacket();
-  return true;
+  int written =
+      snprintf(jsonbuf + pos, sizeof(jsonbuf) - pos,
+               "{\"latitude\":%.4f,\"longitude\":%.4f,\"rowers\":{", lat, lon);
+  if (written < 0 || pos + static_cast<size_t>(written) >= sizeof(jsonbuf)) {
+    return false;
+  }
+  pos += static_cast<size_t>(written);
+
+  bool firstRower = true;
+  for (int i = 0; i < static_cast<int>(MAX_ROWERS); i++) {
+    if (!active[i]) {
+      continue;
+    }
+
+    written = snprintf(jsonbuf + pos, sizeof(jsonbuf) - pos,
+                       "%s\"r%d\":{\"angle\":%.1f,\"force\":%.1f}",
+                       firstRower ? "" : ",", i + 1, angles[i], forces[i]);
+    if (written < 0 || pos + static_cast<size_t>(written) >= sizeof(jsonbuf)) {
+      return false;
+    }
+    pos += static_cast<size_t>(written);
+    firstRower = false;
+  }
+
+  written = snprintf(jsonbuf + pos, sizeof(jsonbuf) - pos, "}}");
+  if (written < 0 || pos + static_cast<size_t>(written) >= sizeof(jsonbuf)) {
+    return false;
+  }
+  pos += static_cast<size_t>(written);
+
+  if (pos > ESP_NOW_MAX_DATA_LEN) {
+    return false;
+  }
+
+  esp_err_t err = esp_now_send(s_coachPeer.mac,
+                               reinterpret_cast<const uint8_t *>(jsonbuf), pos);
+  return (err == ESP_OK);
 }
+
 } // namespace Rowing
