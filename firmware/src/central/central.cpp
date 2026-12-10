@@ -5,8 +5,6 @@
 #include <cstring>
 #include "central_unit.h"
 #include "rowing_imu.h"
-#include "rowing_protocol.h"      // shared packet formats (struct_message, commands, status)
-#include "central_oar_control.h"  // OTA/reboot commands, oar status table, serial console
 
 constexpr int MAX_SEATS = static_cast<int>(Rowing::MAX_ROWERS);
 constexpr unsigned long SEAT_TIMEOUT_MS = 1000;
@@ -19,9 +17,7 @@ struct RegisteredRower {
 
 constexpr uint8_t COACH_MAC[6] = {0x48, 0xAF, 0xF3, 0x6A, 0xB4, 0xCC};
 
-// Register known rowers by MAC address and seat number (1..8).
-// Use the oar's STA MAC (printed by the oar at boot, and shown in the
-// 'status' table once the oar sends status packets).
+// Register known rowers by MAC address and seat number (1..8)
 constexpr RegisteredRower REGISTERED_ROWERS[] = {
   {1, {0x38, 0x3e, 0x51, 0x49, 0x31, 0x04}}, // Seat 1 -> r1
   // Add seats 2..8 below as needed:
@@ -31,19 +27,17 @@ constexpr RegisteredRower REGISTERED_ROWERS[] = {
 constexpr size_t NUM_REGISTERED_ROWERS =
     sizeof(REGISTERED_ROWERS) / sizeof(REGISTERED_ROWERS[0]);
 
-// Older oar firmware sent telemetry without seat_number (20 bytes).
-// Current oar firmware sends struct_message from rowing_protocol.h (24 bytes).
-// Both are accepted; the seat always comes from the sender's MAC.
-typedef struct legacy_struct_message {
+// Must match the sender's over-the-air packet layout (no seat_number in payload)
+typedef struct struct_message {
   float accZ;
   float gyroY;
   float x_angle; // blade feather angle (IMU Y-axis)
   float y_angle; // catch/finish angle (IMU Z-axis)
   float force;   // blade force (lbs)
-} legacy_struct_message;
+} struct_message;
 
 struct SeatState {
-  legacy_struct_message data{};  // telemetry fields only
+  struct_message data{};
   unsigned long lastSeenMs = 0;
   bool active = false;
 };
@@ -65,34 +59,9 @@ int findSeatIndexByMac(const uint8_t *mac) {
   return -1;
 }
 
-// Parse either telemetry format into the legacy (fields-only) layout.
-bool decodeTelemetry(const uint8_t *data, int len, legacy_struct_message &out) {
-  if (len == static_cast<int>(sizeof(struct_message))) {
-    struct_message m{};
-    memcpy(&m, data, sizeof(m));
-    out.accZ = m.accZ;
-    out.gyroY = m.gyroY;
-    out.x_angle = m.x_angle;
-    out.y_angle = m.y_angle;
-    out.force = m.force;
-    return true;
-  }
-  if (len == static_cast<int>(sizeof(legacy_struct_message))) {
-    memcpy(&out, data, sizeof(out));
-    return true;
-  }
-  return false;
-}
-
 // Callback when ESP-NOW data arrives
 void OnDataRecv(const esp_now_recv_info_t *info, const uint8_t *incomingData, int len) {
   if (info == nullptr || info->src_addr == nullptr || incomingData == nullptr) {
-    return;
-  }
-
-  // Oar status packets (state / IP / firmware version). Accepted from any
-  // MAC so unregistered oars still show up in the 'status' table.
-  if (oarControlHandlePacket(info->src_addr, incomingData, len)) {
     return;
   }
 
@@ -102,14 +71,14 @@ void OnDataRecv(const esp_now_recv_info_t *info, const uint8_t *incomingData, in
     return;
   }
 
-  legacy_struct_message incoming{};
-  if (!decodeTelemetry(incomingData, len, incoming)) {
-    Serial.printf("Seat %d unexpected byte count: %d (expected %u or %u)\n",
-                  idx + 1, len,
-                  static_cast<unsigned>(sizeof(struct_message)),
-                  static_cast<unsigned>(sizeof(legacy_struct_message)));
+  if (len != static_cast<int>(sizeof(struct_message))) {
+    Serial.printf("Seat %d unexpected byte count: %d (expected %u)\n",
+                  idx + 1, len, static_cast<unsigned>(sizeof(struct_message)));
     return;
   }
+
+  struct_message incoming{};
+  memcpy(&incoming, incomingData, sizeof(incoming));
 
   seats[idx].data = incoming;
   seats[idx].lastSeenMs = millis();
@@ -120,18 +89,12 @@ void OnDataRecv(const esp_now_recv_info_t *info, const uint8_t *incomingData, in
   telemetry.angle = incoming.y_angle;
   cu.ingest_oar_packet(info->src_addr, telemetry);
 
-  // Per-packet printing floods Serial at 50 Hz per oar; toggle with 'mon'.
-  if (g_oarMonitor) {
-    Serial.printf("Seat r%d | Force: %.2f | AngleY: %.2f | GyroY: %.2f\n",
-                  idx + 1, incoming.force, incoming.y_angle, incoming.gyroY);
-  }
+  Serial.printf("Seat r%d | Force: %.2f | AngleY: %.2f | GyroY: %.2f\n",
+                idx + 1, incoming.force, incoming.y_angle, incoming.gyroY);
 }
 
 // Callback when an ESP-NOW packet is sent
 void OnDataSent(const wifi_tx_info_t *tx_info, esp_now_send_status_t status) {
-  if (!g_oarMonitor && status == ESP_NOW_SEND_SUCCESS) {
-    return;  // only report failures unless monitoring
-  }
   const uint8_t *mac_addr = (tx_info != nullptr) ? tx_info->des_addr : nullptr;
   char macStr[18] = "00:00:00:00:00:00";
 
@@ -188,7 +151,6 @@ void setup() {
   delay(1500);
 
   WiFi.mode(WIFI_AP_STA);
-  WiFi.setSleep(false);  // keep the radio awake: oars rely on ACKs and commands
   esp_wifi_set_max_tx_power(78);
   esp_wifi_set_protocol(WIFI_IF_STA,
                         WIFI_PROTOCOL_11B | WIFI_PROTOCOL_11G |
@@ -210,8 +172,6 @@ void setup() {
   Serial.println(WiFi.softAPIP());
   Serial.print("Central STA MAC: ");
   Serial.println(WiFi.macAddress());
-  Serial.print("Central AP MAC: ");
-  Serial.println(WiFi.softAPmacAddress());
   Serial.print("Central Wi-Fi Channel: ");
   Serial.println(cu.get_chan());
 
@@ -230,15 +190,11 @@ void setup() {
   for (size_t i = 0; i < NUM_REGISTERED_ROWERS; i++) {
     addEspNowPeer(REGISTERED_ROWERS[i].mac, ch);
   }
-
-  // Broadcast peer for oar commands (ota / exit / reboot)
-  oarControlBegin();
 }
 
 void loop() {
   cu.process();
   forwardPhoneMessagesToRower();
-  oarControlConsole();  // serial: ota <seat|all> [s] | exit | reboot | status | mon
 
   unsigned long now = millis();
   float angles[MAX_SEATS] = {0};
