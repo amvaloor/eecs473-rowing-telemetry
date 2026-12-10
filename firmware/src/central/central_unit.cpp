@@ -271,6 +271,12 @@ int CentralUnit::rower_data_receive(char *msg, int msg_len) {
     int bytesRead = udp.read(msg, toRead);
     if (bytesRead > 0) {
       msg[bytesRead] = '\0';
+      Serial.printf("[UDP RX] from %s:%u (%d/%d bytes): %s\n",
+                    udp.remoteIP().toString().c_str(),
+                    udp.remotePort(),
+                    bytesRead,
+                    udp_size,
+                    msg);
     }
     return bytesRead;
   }
@@ -300,11 +306,8 @@ bool CentralUnit::rower_data_send(const float angles[MAX_ROWERS],
       active == nullptr) {
     return false;
   }
-  if (!s_coachPeer.registered) {
-    return false;
-  }
 
-  char jsonbuf[256];
+  char jsonbuf[512];
   size_t pos = 0;
 
   int written =
@@ -331,11 +334,21 @@ bool CentralUnit::rower_data_send(const float angles[MAX_ROWERS],
     firstRower = false;
   }
 
-  written = snprintf(jsonbuf + pos, sizeof(jsonbuf) - pos, "}}");
+  written = snprintf(jsonbuf + pos, sizeof(jsonbuf) - pos, "}}\n");
   if (written < 0 || pos + static_cast<size_t>(written) >= sizeof(jsonbuf)) {
     return false;
   }
   pos += static_cast<size_t>(written);
+
+  bool udpOk = false;
+  if (udp.beginPacket(IPAddress(255, 255, 255, 255), TELEMETRY_UDP_PORT) == 1) {
+    udp.write(reinterpret_cast<const uint8_t *>(jsonbuf), pos);
+    udpOk = (udp.endPacket() == 1);
+  }
+
+  if (!s_coachPeer.registered) {
+    return udpOk;
+  }
 
   if (pos > ESP_NOW_MAX_DATA_LEN) {
     return false;

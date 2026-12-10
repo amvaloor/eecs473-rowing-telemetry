@@ -8,6 +8,7 @@
 
 constexpr int MAX_SEATS = static_cast<int>(Rowing::MAX_ROWERS);
 constexpr unsigned long SEAT_TIMEOUT_MS = 1000;
+constexpr bool ENABLE_COACH_SEND = false;
 
 struct RegisteredRower {
   int seat_number;
@@ -125,38 +126,29 @@ void forwardPhoneMessagesToRower() {
   int targetUser = 0;
   char phoneMsg[ESP_NOW_MAX_DATA_LEN + 1];
 
-  if (!cu.poll_phone_message(targetUser, phoneMsg, sizeof(phoneMsg))) {
-    return;
-  }
+  while (cu.poll_phone_message(targetUser, phoneMsg, sizeof(phoneMsg))) {
+    uint8_t rowerMac[6] = {0};
+    size_t seatIdx = static_cast<size_t>(targetUser - 1);
+    if (!cu.get_oar_mac(seatIdx, rowerMac)) {
+      Serial.printf("Phone message for rower %d ignored: MAC not registered\n", targetUser);
+      continue;
+    }
 
-  uint8_t rowerMac[6] = {0};
-  size_t seatIdx = static_cast<size_t>(targetUser - 1);
-  if (!cu.get_oar_mac(seatIdx, rowerMac)) {
-    Serial.printf("Phone message for rower %d ignored: MAC not registered\n", targetUser);
-    return;
-  }
-
-  size_t msgLen = strlen(phoneMsg);
-  esp_err_t err = esp_now_send(rowerMac,
-                               reinterpret_cast<const uint8_t *>(phoneMsg),
-                               msgLen);
-  if (err != ESP_OK) {
-    Serial.printf("Failed to forward message to rower %d (err %d)\n", targetUser, err);
+    size_t msgLen = strlen(phoneMsg);
+    esp_err_t err = esp_now_send(rowerMac,
+                                 reinterpret_cast<const uint8_t *>(phoneMsg),
+                                 msgLen);
+    if (err != ESP_OK) {
+      Serial.printf("Failed to forward message to rower %d (err %d)\n", targetUser, err);
+    } else {
+      Serial.printf("Forwarded '%s' to rower %d\n", phoneMsg, targetUser);
+    }
   }
 }
 
 void setup() {
   Serial.begin(115200);
-
-  if (!cu.begin()) {
-    Serial.println("Failed to start CentralUnit (SoftAP / UDP)");
-    return;
-  }
-
-  cu.register_coach(COACH_MAC);
-  for (size_t i = 0; i < NUM_REGISTERED_ROWERS; i++) {
-    cu.register_oar(REGISTERED_ROWERS[i].mac);
-  }
+  delay(1500);
 
   WiFi.mode(WIFI_AP_STA);
   esp_wifi_set_max_tx_power(78);
@@ -164,12 +156,24 @@ void setup() {
                         WIFI_PROTOCOL_11B | WIFI_PROTOCOL_11G |
                         WIFI_PROTOCOL_11N | WIFI_PROTOCOL_LR);
 
+  if (!cu.begin()) {
+    Serial.println("Failed to start CentralUnit (SoftAP / UDP)");
+    return;
+  }
+
+  if (ENABLE_COACH_SEND) {
+    cu.register_coach(COACH_MAC);
+  }
+  for (size_t i = 0; i < NUM_REGISTERED_ROWERS; i++) {
+    cu.register_oar(REGISTERED_ROWERS[i].mac);
+  }
+
   Serial.print("SoftAP IP: ");
   Serial.println(WiFi.softAPIP());
   Serial.print("Central STA MAC: ");
   Serial.println(WiFi.macAddress());
   Serial.print("Central Wi-Fi Channel: ");
-  Serial.println(WiFi.channel());
+  Serial.println(cu.get_chan());
 
   if (esp_now_init() != ESP_OK) {
     Serial.println("Error initializing ESP-NOW");
@@ -179,9 +183,12 @@ void setup() {
   esp_now_register_recv_cb(OnDataRecv);
   esp_now_register_send_cb(OnDataSent);
 
-  addEspNowPeer(COACH_MAC, 0);
+  uint8_t ch = cu.get_chan();
+  if (ENABLE_COACH_SEND) {
+    addEspNowPeer(COACH_MAC, ch);
+  }
   for (size_t i = 0; i < NUM_REGISTERED_ROWERS; i++) {
-    addEspNowPeer(REGISTERED_ROWERS[i].mac, 0);
+    addEspNowPeer(REGISTERED_ROWERS[i].mac, ch);
   }
 }
 
@@ -209,7 +216,7 @@ void loop() {
   static double lon = -83.7409;
   static unsigned long lastSend = 0;
 
-  if (now - lastSend >= 13) {
+  if (now - lastSend >= 100) {
     lastSend = now;
     cu.rower_data_send(angles, forces, active, lat, lon);
     lat -= 0.001;
