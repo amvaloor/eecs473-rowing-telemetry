@@ -200,6 +200,9 @@ struct OarRecord {
 /// Toggled by the "mon" console command: print every telemetry packet.
 extern volatile bool g_oarMonitor;
 
+/// Toggled by the "gps [on|off]" console command: print GPS debug output.
+extern volatile bool g_gpsDebug;
+
 /// Human-readable name for an OarState value.
 const char *oarStateName(uint8_t s);
 
@@ -225,6 +228,7 @@ void oarPrintTable();
 ///   tare <seat> [imu|force] zero IMU angles and/or force (default both)
 ///   status                  print oar table
 ///   mon                     toggle per-packet telemetry printing
+///   gps [on|off]            toggle GPS debug printing
 void oarControlConsole(Stream &io = Serial);
 
 } // namespace Rowing

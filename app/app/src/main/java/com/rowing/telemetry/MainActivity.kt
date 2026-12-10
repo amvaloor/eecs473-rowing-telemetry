@@ -153,12 +153,16 @@ fun MainApp(modifier: Modifier = Modifier) {
     val state by view.readOnlyState.collectAsState()
     val outings by view.outings.collectAsState()
 
+    // On an outing the boat's GPS drives the map. Until the central reports
+    // a fix, keep tracking the phone so the map has somewhere to center.
+    val boatHasFix = state.boatPosition != null
     PhoneLocationTracker(
-        onOuting = state.onOuting,
+        onOuting = state.onOuting && boatHasFix,
         onLocationUpdate = view::updatePhonePosition
     )
 
-    val activePosition = if (state.onOuting) state.boatPosition else state.phonePosition
+    val showingBoat = state.onOuting && boatHasFix
+    val activePosition = if (showingBoat) state.boatPosition else state.phonePosition
 
     BackHandler(enabled = isMap) {
         isMap = false
@@ -169,6 +173,7 @@ fun MainApp(modifier: Modifier = Modifier) {
             modifier = modifier,
             position = activePosition,
             onOuting = state.onOuting,
+            showingBoat = showingBoat,
             outingPath = state.outingPath,
             toggleMap = { isMap = false }
         )
@@ -288,6 +293,7 @@ fun MapMode(
     modifier: Modifier = Modifier,
     position: GeoPoint? = null,
     onOuting: Boolean = false,
+    showingBoat: Boolean = onOuting,
     outingPath: List<GeoPoint> = emptyList(),
     toggleMap: () -> Unit = {},
 ) {
@@ -381,7 +387,7 @@ fun MapMode(
                     marker.position = position
 
                     val iconRes =
-                        if (onOuting) R.drawable.ic_navigation else R.drawable.ic_smartphone
+                        if (showingBoat) R.drawable.ic_navigation else R.drawable.ic_smartphone
                     marker.icon = ContextCompat.getDrawable(context, iconRes)
                 } else {
                     marker.isEnabled = false

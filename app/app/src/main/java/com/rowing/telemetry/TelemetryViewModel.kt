@@ -35,6 +35,17 @@ class TelemetryViewModel(
     private var lastGpsPoint: GeoPoint? = null
     private var lastGpsMilis: Long? = null
 
+    // Closed in onCleared() so a new ViewModel can bind the port again
+    // (receive() blocks and doesn't notice coroutine cancellation).
+    @Volatile
+    private var udpSocket: DatagramSocket? = null
+
+    override fun onCleared() {
+        udpSocket?.close()
+        udpSocket = null
+        super.onCleared()
+    }
+
     init {
         startListening()
     }
@@ -56,6 +67,9 @@ class TelemetryViewModel(
             current.copy(
                 onOuting = startingNewOuting,
                 distance = if (startingNewOuting) 0.0f else current.distance,
+                // Forget the last outing's fix so the map uses the phone until
+                // the central reports a fresh one.
+                boatPosition = if (startingNewOuting) null else current.boatPosition,
                 outingPath = if (startingNewOuting) emptyList() else current.outingPath
             )
         }
@@ -104,7 +118,11 @@ class TelemetryViewModel(
         viewModelScope.launch(Dispatchers.IO) {
             try {
                 val port = 12345
-                val socket = DatagramSocket(port)
+                val socket = DatagramSocket(null).apply {
+                    reuseAddress = true
+                    bind(java.net.InetSocketAddress(port))
+                }
+                udpSocket = socket
                 val buffer = ByteArray(1024)
 
                 Log.d("UDP", "Socket opened, waiting for packets...")
@@ -131,8 +149,8 @@ class TelemetryViewModel(
             val now = System.currentTimeMillis()
 
             // per boat
-            val lat = json.getDouble("latitude")
-            val lon = json.getDouble("longitude")
+            val lat = json.optDouble("latitude", Double.NaN)
+            val lon = json.optDouble("longitude", Double.NaN)
 
             // per rower
             val rowers = json.optJSONObject("rowers")
@@ -149,22 +167,35 @@ class TelemetryViewModel(
                 }
             }
 
-            val isValidGPS = lat != 0.0 || lon != 0.0
+            // Missing fields come back as NaN; 0,0 means the central has no fix yet.
+            val isValidGPS = !lat.isNaN() && !lon.isNaN() && (lat != 0.0 || lon != 0.0)
             val newPos = if (isValidGPS) GeoPoint(lat, lon) else null
 
             var estimatedSpeed = state.value.speed
             if (newPos != null) {
                 val lastPos = lastGpsPoint
                 val lastTime = lastGpsMilis
-                if (lastPos != null && lastTime != null) {
-                    val secDiff = (now - lastTime) / 1000
-                    val metersDiff = lastPos.distanceToAsDouble(newPos)
-                    val rawSpeed = (metersDiff / secDiff).toFloat()
-                    estimatedSpeed = ((0.3 * rawSpeed) + (0.7 * estimatedSpeed)).toFloat()
-
+                if (lastPos == null || lastTime == null) {
+                    // First fix: remember it so the next one can give a speed.
+                    lastGpsPoint = newPos
+                    lastGpsMilis = now
+                } else {
+                    // Floating-point seconds: the old Long division gave 0 for
+                    // packets under 1 s apart (10 Hz), so speed went to Infinity.
+                    val secDiff = (now - lastTime) / 1000.0
+                    if (secDiff >= 0.5) {
+                        val metersDiff = lastPos.distanceToAsDouble(newPos)
+                        val rawSpeed = if (metersDiff >= 0.5) {
+                            (metersDiff / secDiff).coerceAtMost(100.0).toFloat()
+                        } else {
+                            0f
+                        }
+                        val safePrevSpeed = if (estimatedSpeed.isFinite()) estimatedSpeed else 0f
+                        estimatedSpeed = ((0.3 * rawSpeed) + (0.7 * safePrevSpeed)).toFloat()
+                        lastGpsPoint = newPos
+                        lastGpsMilis = now
+                    }
                 }
-                lastGpsPoint = newPos
-                lastGpsMilis = now
             }
 
             state.update { currentState ->

@@ -424,6 +424,7 @@ bool CentralUnit::rower_data_send(const float angles[MAX_ROWERS],
 
 static OarRecord g_oars[OAR_MAX_SEATS + 1];  // index = seat number
 volatile bool g_oarMonitor = false;
+volatile bool g_gpsDebug = true;  // GPS debug on by default while bringing up the GPS
 static const uint8_t OAR_BROADCAST[6] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
 
 const char *oarStateName(uint8_t s) {
@@ -536,6 +537,7 @@ void oarPrintTable() {
 //   tare <seat> [imu|force] zero IMU angles and/or force (default both)
 //   status                 print oar table
 //   mon                   toggle per-packet telemetry printing
+//   gps [on|off]          toggle GPS debug printing
 void oarControlConsole(Stream &io) {
   static char line[48];
   static uint8_t n = 0;
@@ -556,6 +558,11 @@ void oarControlConsole(Stream &io) {
 
     if (strcmp(verb, "status") == 0) {
       oarPrintTable();
+    } else if (strcmp(verb, "gps") == 0) {
+      if (strcmp(who, "on") == 0) g_gpsDebug = true;
+      else if (strcmp(who, "off") == 0) g_gpsDebug = false;
+      else g_gpsDebug = !g_gpsDebug;
+      io.printf("GPS debug %s\n", g_gpsDebug ? "ON" : "OFF");
     } else if (strcmp(verb, "mon") == 0) {
       g_oarMonitor = !g_oarMonitor;
       io.printf("Telemetry monitor %s\n", g_oarMonitor ? "ON" : "OFF");
@@ -576,7 +583,7 @@ void oarControlConsole(Stream &io) {
       io.printf("Sent REBOOT to %s\n", who);
     } else {
       io.println("Commands: ota <seat|all> [seconds] | exit <seat|all> | reboot <seat|all> | "
-                 "tare <seat|all> [imu|force] | status | mon");
+                 "tare <seat|all> [imu|force] | status | mon | gps [on|off]");
     }
   }
 }
