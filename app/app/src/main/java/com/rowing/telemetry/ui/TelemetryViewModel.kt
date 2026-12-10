@@ -25,6 +25,8 @@ import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.InetAddress
 import android.net.ConnectivityManager
+import com.rowing.telemetry.data.telemetry.StrokeDetector
+import com.rowing.telemetry.data.telemetry.StrokeSegmenter
 import com.rowing.telemetry.data.telemetry.TelemetryChannel
 import kotlin.collections.iterator
 
@@ -40,6 +42,9 @@ class TelemetryViewModel(
     private var outingStartDistanceMeters: Float = 0f
     private var lastGpsPoint: GeoPoint? = null
     private var lastGpsMilis: Long? = null
+
+    // Per-rower drive/recovery detection for the live force curves.
+    private val strokeSegmenter = StrokeSegmenter()
 
     // Closed in onCleared() so a new ViewModel can bind the port again
     // (receive() blocks and doesn't notice coroutine cancellation).
@@ -123,6 +128,7 @@ class TelemetryViewModel(
                 forceCurves = emptyMap()
             )
         }
+        strokeSegmenter.reset()
     }
 
     private fun startListening() {
@@ -207,18 +213,28 @@ class TelemetryViewModel(
                 }
             }
 
+            // Decide stroke boundaries once per sample, outside state.update
+            // (its lambda can be retried).
+            val strokeEvents = parsedRowers.mapValues { (rowerNum, point) ->
+                strokeSegmenter.add(rowerNum, point.x, point.y, now)
+            }
+
             state.update { currentState ->
                 val updatedCurves = currentState.forceCurves.toMutableMap()
 
-                for ((rowerNum, newPoint) in parsedRowers) {
-                    val curve = updatedCurves[rowerNum]?.toMutableList() ?: mutableListOf()
-
-                    if (curve.isNotEmpty() && newPoint.x < curve.last().x) {
-                        curve.clear()
+                // Only the drive is plotted. During the recovery the last
+                // drive's curve stays on screen.
+                for ((rowerNum, event) in strokeEvents) {
+                    val curve = when (event) {
+                        is StrokeDetector.Event.DriveStarted ->
+                            event.points.map { Offset(it.angle, it.force) }.toMutableList()
+                        is StrokeDetector.Event.DrivePoint ->
+                            (updatedCurves[rowerNum]?.toMutableList() ?: mutableListOf()).apply {
+                                add(Offset(event.point.angle, event.point.force))
+                            }
+                        else -> continue
                     }
-                    curve.add(newPoint)
-                    if (curve.size > 500) curve.removeAt(0)
-
+                    while (curve.size > 500) curve.removeAt(0)
                     updatedCurves[rowerNum] = curve
                 }
 

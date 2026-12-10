@@ -1,6 +1,6 @@
 package com.rowing.telemetry.data.history
 
-import kotlin.math.abs
+import com.rowing.telemetry.data.telemetry.StrokeDetector
 
 data class OutingSummaryMetrics(
     val durationMillis: Long,
@@ -18,8 +18,7 @@ object OutingMetricsCalculator {
         samples: List<OutingSampleEntity>,
         startTimeMillis: Long,
         endTimeMillis: Long,
-        totalDistanceMeters: Float,
-        minAngleDelta: Float = 4f
+        totalDistanceMeters: Float
     ): OutingSummaryMetrics {
         val durationMillis = (endTimeMillis - startTimeMillis).coerceAtLeast(0L)
         val distanceMeters = totalDistanceMeters.coerceAtLeast(0f)
@@ -44,54 +43,17 @@ object OutingMetricsCalculator {
         val releaseAngles = mutableListOf<Float>()
         val catchTimestamps = mutableListOf<Long>()
 
-        // Track alternating local extrema (catch = trough before rising, release = peak before falling)
-        var candidateAngle = sorted.first().angle
-        var candidateTime = sorted.first().timestampMillis
-        var trend: Int = 0 // 0 = undecided, 1 = rising toward release, -1 = falling toward catch
-
-        for (i in 1 until sorted.size) {
-            val currentAngle = sorted[i].angle
-            val currentTime = sorted[i].timestampMillis
-
-            when (trend) {
-                0 -> {
-                    val diff = currentAngle - candidateAngle
-                    if (abs(diff) >= minAngleDelta) {
-                        trend = if (diff > 0f) 1 else -1
-                        if (trend == 1) {
-                            // Started rising from initial low -> treat start/trough as catch
-                            catchAngles.add(candidateAngle)
-                            catchTimestamps.add(candidateTime)
-                        }
-                    }
+        // Same drive/recovery detection as the live force curve.
+        val detector = StrokeDetector()
+        for (sample in sorted) {
+            when (val event = detector.add(sample.angle, sample.force, sample.timestampMillis)) {
+                is StrokeDetector.Event.DriveStarted -> {
+                    val catchPoint = event.points.first()
+                    catchAngles.add(catchPoint.angle)
+                    catchTimestamps.add(catchPoint.timeMs)
                 }
-                1 -> {
-                    // Moving toward release (peak)
-                    if (currentAngle >= candidateAngle) {
-                        candidateAngle = currentAngle
-                        candidateTime = currentTime
-                    } else if (candidateAngle - currentAngle >= minAngleDelta) {
-                        // Confirmed release peak
-                        releaseAngles.add(candidateAngle)
-                        candidateAngle = currentAngle
-                        candidateTime = currentTime
-                        trend = -1
-                    }
-                }
-                -1 -> {
-                    // Moving toward catch (trough)
-                    if (currentAngle <= candidateAngle) {
-                        candidateAngle = currentAngle
-                        candidateTime = currentTime
-                    } else if (currentAngle - candidateAngle >= minAngleDelta) {
-                        // Confirmed catch trough
-                        catchAngles.add(candidateAngle)
-                        catchTimestamps.add(candidateTime)
-                        candidateAngle = currentAngle
-                        candidateTime = currentTime
-                        trend = 1
-                    }
-                }
+                is StrokeDetector.Event.StrokeEnded -> releaseAngles.add(event.releaseAngle)
+                else -> {}
             }
         }
 
