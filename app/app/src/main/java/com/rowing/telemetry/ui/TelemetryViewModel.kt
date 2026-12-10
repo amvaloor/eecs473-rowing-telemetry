@@ -1,4 +1,4 @@
-package com.rowing.telemetry
+package com.rowing.telemetry.ui
 
 import android.content.Context
 import android.net.NetworkCapabilities
@@ -25,6 +25,8 @@ import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.InetAddress
 import android.net.ConnectivityManager
+import com.rowing.telemetry.data.telemetry.TelemetryChannel
+import kotlin.collections.iterator
 
 class TelemetryViewModel(
     private val outingDao: OutingDAO

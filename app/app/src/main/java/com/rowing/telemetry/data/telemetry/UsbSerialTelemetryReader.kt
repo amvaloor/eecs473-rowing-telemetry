@@ -1,4 +1,4 @@
-package com.rowing.telemetry
+package com.rowing.telemetry.data.telemetry
 
 import android.app.PendingIntent
 import android.content.BroadcastReceiver

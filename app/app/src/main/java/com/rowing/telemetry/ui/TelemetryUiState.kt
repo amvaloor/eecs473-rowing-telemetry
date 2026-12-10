@@ -1,4 +1,4 @@
-package com.rowing.telemetry
+package com.rowing.telemetry.ui
 
 import androidx.compose.ui.geometry.Offset
 import org.osmdroid.util.GeoPoint
