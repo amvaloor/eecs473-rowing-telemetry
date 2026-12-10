@@ -1,4 +1,4 @@
-#pragma once
+
 #include "central_unit.h"
 #include "IPAddress.h"
 #include "rowing_softap.h"
@@ -13,25 +13,25 @@ bool CentralUnit::begin() {
   return udp.begin(12345); // TODO
 }
 
-bool CentralUnit::stop() {}
+// bool CentralUnit::stop() {}
 
 void CentralUnit::process() {}
 
-bool CentralUnit::send_packet() {}
+// bool CentralUnit::send_packet() {}
 
-bool CentralUnit::get_packet(int node_id, Packet &p) {}
+// bool CentralUnit::get_packet(int node_id, Packet &p) {}
 
-bool CentralUnit::get_all_packets(Packet *ps, uint32_t size) {}
+// bool CentralUnit::get_all_packets(Packet *ps, uint32_t size) {}
 
-bool CentralUnit::register_coach(const uint8_t *mac_addr) {}
+// bool CentralUnit::register_coach(const uint8_t *mac_addr) {}
 
-bool CentralUnit::register_oar(const uint8_t *mac_addr) {}
+// bool CentralUnit::register_oar(const uint8_t *mac_addr) {}
 
-uint8_t CentralUnit::get_chan() const {}
+// uint8_t CentralUnit::get_chan() const {}
 
-bool CentralUnit::is_active() const {}
+// bool CentralUnit::is_active() const {}
 
-uint8_t CentralUnit::get_client_count() const {}
+// uint8_t CentralUnit::get_client_count() const {}
 
 int CentralUnit::rower_data_receive(char *msg, int msg_len) {
   int udp_size = udp.parsePacket();
@@ -41,15 +41,13 @@ int CentralUnit::rower_data_receive(char *msg, int msg_len) {
   return 0;
 }
 
-bool CentralUnit::rower_data_send(float force, float angle, float dist,
-                                  float speed, double lat, double lon) {
+bool CentralUnit::rower_data_send(float force, float angle, double lat, double lon) {
   udp.beginPacket(IPAddress(255, 255, 255, 255), 12345);
 
   char jsonbuf[128];
   snprintf(jsonbuf, 128,
-           "{\"angle\":%.2f, \"force\":%.2f, \"distance\":%.2f, "
-           "\"speed\":%.2f, \"latitude\":%.4f, \"longitude\":%.4f}",
-           angle, force, dist, speed, lat, lon);
+           "{\"latitude\":%.4f, \"longitude\":%.4f, \"rowers\":{\"1\":{\"angle\":%.2f, \"force\":%.2f}}}\n",
+            lat, lon, angle, force);
 
   udp.print(jsonbuf);
   udp.endPacket();

@@ -1,7 +1,5 @@
 // central_unit.h
 #pragma once
-
-#include "rowing_espnow.h"
 #include "rowing_softap.h"
 #include <WiFiUdp.h>
 #include <cstdint>
@@ -9,10 +7,10 @@
 namespace Rowing {
 class CentralUnit {
 private:
-  //ESP_NOW esp;
   SoftAP ap;
   WiFiUDP udp;
   uint8_t channel;
+  int imu_tare;
 
 public:
   /**
@@ -62,7 +60,7 @@ public:
    *
    * @return True if success
    */
-  bool get_packet(int node_id, Packet &p);
+  //bool get_packet(int node_id, Packet &p);
 
   /**
    * @brief Get packets from all oar units
@@ -72,7 +70,7 @@ public:
    *
    * @return True if success
    */
-  bool get_all_packets(Packet *ps, uint32_t size);
+  //bool get_all_packets(Packet *ps, uint32_t size);
 
   /**
    * @brief Registers a coach unit
@@ -115,7 +113,7 @@ public:
 
   int rower_data_receive(char *msg, int msg_len);
 
-  bool rower_data_send(float force, float angle, float dist, float speed,
+  bool rower_data_send(float force, float angle,
                        double lat, double lon);
 };
 } // namespace Rowing

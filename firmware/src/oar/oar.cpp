@@ -39,7 +39,7 @@ const float CAL_TO_BLADE_SCALE       = CAL_LEVER_ARM_IN / BLADE_LEVER_ARM_IN; //
 int stable_count = 0;
 bool is_squared = true; // Later: set from IMU y_angle (blade feather angle)
 
-uint8_t centralAddress[] = {0x48, 0xAF, 0xF3, 0x6A, 0x72, 0xF4}; // verify 
+uint8_t centralAddress[] = {0x48, 0xAF, 0xF3, 0x6A, 0xB4, 0xCC}; // verify 
 using namespace Rowing;
 
 typedef struct struct_message {
