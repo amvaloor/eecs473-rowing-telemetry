@@ -312,7 +312,7 @@ bool CentralUnit::rower_data_send(const float angles[MAX_ROWERS],
 
   int written =
       snprintf(jsonbuf + pos, sizeof(jsonbuf) - pos,
-               "{\"latitude\":%.4f,\"longitude\":%.4f,\"rowers\":{", lat, lon);
+               "{\"latitude\":%.6f,\"longitude\":%.6f,\"rowers\":{", lat, lon);
   if (written < 0 || pos + static_cast<size_t>(written) >= sizeof(jsonbuf)) {
     return false;
   }

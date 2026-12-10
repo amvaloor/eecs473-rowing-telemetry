@@ -2,6 +2,7 @@
 #include <WiFi.h>
 #include <esp_now.h>
 #include <esp_wifi.h>
+#include <TinyGPSPlus.h>
 #include <cstring>
 #include "central_unit.h"
 #include "rowing_imu.h"
@@ -9,6 +10,13 @@
 constexpr int MAX_SEATS = static_cast<int>(Rowing::MAX_ROWERS);
 constexpr unsigned long SEAT_TIMEOUT_MS = 1000;
 constexpr bool ENABLE_COACH_SEND = false;
+
+static const int GPS_RX_PIN = 16; // Connect to GPS TX
+static const int GPS_TX_PIN = 17; // Connect to GPS RX
+static const unsigned long GPS_STATUS_INTERVAL_MS = 5000;
+static const unsigned long TELEMETRY_SEND_INTERVAL_MS = 100;
+
+TinyGPSPlus gps;
 
 struct RegisteredRower {
   int seat_number;
@@ -146,9 +154,43 @@ void forwardPhoneMessagesToRower() {
   }
 }
 
+void processGps(unsigned long now, unsigned long &lastStatusPrint,
+                double &lastValidLat, double &lastValidLon, bool &hasFix) {
+  while (Serial2.available() > 0) {
+    gps.encode(Serial2.read());
+  }
+
+  if (gps.location.isUpdated() && gps.location.isValid()) {
+    lastValidLat = gps.location.lat();
+    lastValidLon = gps.location.lng();
+    hasFix = true;
+    lastStatusPrint = now;
+
+    Serial.printf("%.6f   %.6f   %02u:%02u:%02u   %u\n",
+                  lastValidLat,
+                  lastValidLon,
+                  gps.time.isValid() ? gps.time.hour() : 0,
+                  gps.time.isValid() ? gps.time.minute() : 0,
+                  gps.time.isValid() ? gps.time.second() : 0,
+                  gps.satellites.isValid() ? gps.satellites.value() : 0);
+  } else if (now - lastStatusPrint >= GPS_STATUS_INTERVAL_MS) {
+    lastStatusPrint = now;
+    if (gps.charsProcessed() < 10) {
+      Serial.println("No GPS data received - check GPS TX -> GPIO 16 wiring and 5V power.");
+    } else {
+      Serial.printf("GPS connected (%lu valid sentences), waiting for satellite fix...\n",
+                    gps.passedChecksum());
+    }
+  }
+}
+
 void setup() {
   Serial.begin(115200);
+  Serial2.begin(9600, SERIAL_8N1, GPS_RX_PIN, GPS_TX_PIN);
   delay(1500);
+
+  Serial.println("ESP32 TinyGPSPlus Reader Started");
+  Serial.println("Latitude    Longitude    UTC Time   Satellites");
 
   WiFi.mode(WIFI_AP_STA);
   esp_wifi_set_max_tx_power(78);
@@ -193,10 +235,16 @@ void setup() {
 }
 
 void loop() {
+  unsigned long now = millis();
+  static unsigned long lastStatusPrint = 0;
+  static double lastValidLat = 0.0;
+  static double lastValidLon = 0.0;
+  static bool hasFix = false;
+
+  processGps(now, lastStatusPrint, lastValidLat, lastValidLon, hasFix);
   cu.process();
   forwardPhoneMessagesToRower();
 
-  unsigned long now = millis();
   float angles[MAX_SEATS] = {0};
   float forces[MAX_SEATS] = {0};
   bool active[MAX_SEATS] = {false};
@@ -212,14 +260,11 @@ void loop() {
     }
   }
 
-  static double lat = 42.2776;
-  static double lon = -83.7409;
   static unsigned long lastSend = 0;
-
-  if (now - lastSend >= 100) {
+  if (now - lastSend >= TELEMETRY_SEND_INTERVAL_MS) {
     lastSend = now;
-    cu.rower_data_send(angles, forces, active, lat, lon);
-    lat -= 0.001;
-    lon += 0.001;
+    double outLat = hasFix ? lastValidLat : 0.0;
+    double outLon = hasFix ? lastValidLon : 0.0;
+    cu.rower_data_send(angles, forces, active, outLat, outLon);
   }
 }
