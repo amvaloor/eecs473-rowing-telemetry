@@ -3,9 +3,10 @@
 #include "rowing_softap.h"
 #include <Arduino.h>
 #include <WiFi.h>
-#include <cstdio>
-#include <cstring>
 #include <esp_now.h>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
 
 namespace {
 constexpr uint8_t DEFAULT_WIFI_CHANNEL = 1;
@@ -28,6 +29,64 @@ bool isValidMac(const uint8_t *mac) {
 
 bool macEquals(const uint8_t *a, const uint8_t *b) {
   return (a != nullptr) && (b != nullptr) && (memcmp(a, b, 6) == 0);
+}
+
+// Lightweight parser for payloads shaped like {"user":1,"message":"hello"}
+bool parsePhonePayload(const char *json, int &out_user, char *out_msg,
+                       size_t out_msg_len) {
+  if (json == nullptr || out_msg == nullptr || out_msg_len == 0) {
+    return false;
+  }
+
+  const char *userKey = strstr(json, "\"user\"");
+  if (userKey == nullptr) {
+    return false;
+  }
+  const char *userColon = strchr(userKey + 6, ':');
+  if (userColon == nullptr) {
+    return false;
+  }
+
+  char *endPtr = nullptr;
+  long parsedUser = strtol(userColon + 1, &endPtr, 10);
+  if (endPtr == userColon + 1 || parsedUser < 1 ||
+      parsedUser > static_cast<long>(MAX_OAR_NODES)) {
+    return false;
+  }
+
+  const char *msgKey = strstr(json, "\"message\"");
+  if (msgKey == nullptr) {
+    return false;
+  }
+  const char *msgColon = strchr(msgKey + 9, ':');
+  if (msgColon == nullptr) {
+    return false;
+  }
+  const char *quoteStart = strchr(msgColon + 1, '"');
+  if (quoteStart == nullptr) {
+    return false;
+  }
+  quoteStart++; // First character inside quotes
+
+  size_t i = 0;
+  const char *p = quoteStart;
+  while (*p != '\0' && *p != '"') {
+    if (*p == '\\' && *(p + 1) != '\0') {
+      p++; // Skip escape backslash for basic escaped characters
+    }
+    if (i + 1 >= out_msg_len) {
+      return false; // Message exceeds output buffer
+    }
+    out_msg[i++] = *p++;
+  }
+
+  if (*p != '"') {
+    return false; // Unterminated string
+  }
+
+  out_msg[i] = '\0';
+  out_user = static_cast<int>(parsedUser);
+  return true;
 }
 } // namespace
 
@@ -153,6 +212,17 @@ bool CentralUnit::register_oar(const uint8_t *mac_addr) {
   return false;
 }
 
+bool CentralUnit::get_oar_mac(size_t seat_index, uint8_t out_mac[6]) const {
+  if (out_mac == nullptr || seat_index >= MAX_OAR_NODES) {
+    return false;
+  }
+  if (!s_oarPeers[seat_index].registered) {
+    return false;
+  }
+  memcpy(out_mac, s_oarPeers[seat_index].mac, 6);
+  return true;
+}
+
 int CentralUnit::find_oar_index(const uint8_t *mac_addr) const {
   if (!isValidMac(mac_addr)) {
     return -1;
@@ -205,6 +275,21 @@ int CentralUnit::rower_data_receive(char *msg, int msg_len) {
     return bytesRead;
   }
   return 0;
+}
+
+bool CentralUnit::poll_phone_message(int &out_user, char *out_msg,
+                                     size_t out_msg_len) {
+  if (!s_active || out_msg == nullptr || out_msg_len == 0) {
+    return false;
+  }
+
+  char rawBuf[384];
+  int len = rower_data_receive(rawBuf, sizeof(rawBuf));
+  if (len <= 0) {
+    return false;
+  }
+
+  return parsePhonePayload(rawBuf, out_user, out_msg, out_msg_len);
 }
 
 bool CentralUnit::rower_data_send(const float angles[MAX_ROWERS],

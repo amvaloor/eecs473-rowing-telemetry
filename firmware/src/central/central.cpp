@@ -1,12 +1,12 @@
-#include "central_unit.h"
-#include "rowing_imu.h"
 #include <Arduino.h>
 #include <WiFi.h>
-#include <cstring>
 #include <esp_now.h>
 #include <esp_wifi.h>
+#include <cstring>
+#include "central_unit.h"
+#include "rowing_imu.h"
 
-constexpr int MAX_SEATS = 8;
+constexpr int MAX_SEATS = static_cast<int>(Rowing::MAX_ROWERS);
 constexpr unsigned long SEAT_TIMEOUT_MS = 1000;
 
 struct RegisteredRower {
@@ -14,20 +14,19 @@ struct RegisteredRower {
   uint8_t mac[6];
 };
 
-constexpr uint8_t COACH_MAC[6] = {0x48, 0xAF, 0xF3, 0x69, 0x9D, 0x94};
+constexpr uint8_t COACH_MAC[6] = {0x48, 0xAF, 0xF3, 0x6A, 0xB4, 0xCC};
 
 // Register known rowers by MAC address and seat number (1..8)
 constexpr RegisteredRower REGISTERED_ROWERS[] = {
-    {1, {0x48, 0xAF, 0xF3, 0x6A, 0x6E, 0x98}}, // Seat 1 -> r1
-    // Add seats 2..8 below as needed:
-    // {2, {0x48, 0xAF, 0xF3, 0x69, 0x9D, 0x94}}, // Seat 2 -> r2
+  {1, {0x38, 0x3e, 0x51, 0x49, 0x31, 0x04}}, // Seat 1 -> r1
+  // Add seats 2..8 below as needed:
+  // {2, {0x48, 0xAF, 0xF3, 0x69, 0x9D, 0x94}}, // Seat 2 -> r2
 };
 
 constexpr size_t NUM_REGISTERED_ROWERS =
     sizeof(REGISTERED_ROWERS) / sizeof(REGISTERED_ROWERS[0]);
 
-// Must match the sender's packet layout (no seat_number transmitted over the
-// air)
+// Must match the sender's over-the-air packet layout (no seat_number in payload)
 typedef struct struct_message {
   float accZ;
   float gyroY;
@@ -46,8 +45,7 @@ SeatState seats[MAX_SEATS];
 Rowing::CentralUnit cu("RowingTelemetry", "RowingPassword");
 
 int findSeatIndexByMac(const uint8_t *mac) {
-  if (mac == nullptr)
-    return -1;
+  if (mac == nullptr) return -1;
 
   for (size_t i = 0; i < NUM_REGISTERED_ROWERS; i++) {
     if (memcmp(mac, REGISTERED_ROWERS[i].mac, 6) == 0) {
@@ -60,8 +58,8 @@ int findSeatIndexByMac(const uint8_t *mac) {
   return -1;
 }
 
-void OnDataRecv(const esp_now_recv_info_t *info, const uint8_t *incomingData,
-                int len) {
+// Callback when ESP-NOW data arrives
+void OnDataRecv(const esp_now_recv_info_t *info, const uint8_t *incomingData, int len) {
   if (info == nullptr || info->src_addr == nullptr || incomingData == nullptr) {
     return;
   }
@@ -73,7 +71,7 @@ void OnDataRecv(const esp_now_recv_info_t *info, const uint8_t *incomingData,
   }
 
   if (len != static_cast<int>(sizeof(struct_message))) {
-    Serial.printf("Seat %d unexpected packet length: %d (expected %u)\n",
+    Serial.printf("Seat %d unexpected byte count: %d (expected %u)\n",
                   idx + 1, len, static_cast<unsigned>(sizeof(struct_message)));
     return;
   }
@@ -85,28 +83,28 @@ void OnDataRecv(const esp_now_recv_info_t *info, const uint8_t *incomingData,
   seats[idx].lastSeenMs = millis();
   seats[idx].active = true;
 
-  Rowing::OarTelemetry pkt{};
-  pkt.force = incoming.force;
-  pkt.angle = incoming.y_angle;
-  cu.ingest_oar_packet(info->src_addr, pkt);
+  Rowing::OarTelemetry telemetry{};
+  telemetry.force = incoming.force;
+  telemetry.angle = incoming.y_angle;
+  cu.ingest_oar_packet(info->src_addr, telemetry);
 
   Serial.printf("Seat r%d | Force: %.2f | AngleY: %.2f | GyroY: %.2f\n",
                 idx + 1, incoming.force, incoming.y_angle, incoming.gyroY);
 }
 
+// Callback when an ESP-NOW packet is sent
 void OnDataSent(const wifi_tx_info_t *tx_info, esp_now_send_status_t status) {
   const uint8_t *mac_addr = (tx_info != nullptr) ? tx_info->des_addr : nullptr;
   char macStr[18] = "00:00:00:00:00:00";
 
   if (mac_addr != nullptr) {
     snprintf(macStr, sizeof(macStr), "%02x:%02x:%02x:%02x:%02x:%02x",
-             mac_addr[0], mac_addr[1], mac_addr[2], mac_addr[3], mac_addr[4],
-             mac_addr[5]);
+             mac_addr[0], mac_addr[1], mac_addr[2], mac_addr[3], mac_addr[4], mac_addr[5]);
   }
 
-  Serial.printf("Packet to: %s send status:\t%s\n", macStr,
-                status == ESP_NOW_SEND_SUCCESS ? "Delivery Success"
-                                               : "Delivery Fail");
+  Serial.printf("Packet to: %s send status:\t%s\n",
+                macStr,
+                status == ESP_NOW_SEND_SUCCESS ? "Delivery Success" : "Delivery Fail");
 }
 
 bool addEspNowPeer(const uint8_t *mac, uint8_t channel = 0) {
@@ -121,6 +119,30 @@ bool addEspNowPeer(const uint8_t *mac, uint8_t channel = 0) {
     return false;
   }
   return true;
+}
+
+void forwardPhoneMessagesToRower() {
+  int targetUser = 0;
+  char phoneMsg[ESP_NOW_MAX_DATA_LEN + 1];
+
+  if (!cu.poll_phone_message(targetUser, phoneMsg, sizeof(phoneMsg))) {
+    return;
+  }
+
+  uint8_t rowerMac[6] = {0};
+  size_t seatIdx = static_cast<size_t>(targetUser - 1);
+  if (!cu.get_oar_mac(seatIdx, rowerMac)) {
+    Serial.printf("Phone message for rower %d ignored: MAC not registered\n", targetUser);
+    return;
+  }
+
+  size_t msgLen = strlen(phoneMsg);
+  esp_err_t err = esp_now_send(rowerMac,
+                               reinterpret_cast<const uint8_t *>(phoneMsg),
+                               msgLen);
+  if (err != ESP_OK) {
+    Serial.printf("Failed to forward message to rower %d (err %d)\n", targetUser, err);
+  }
 }
 
 void setup() {
@@ -138,8 +160,9 @@ void setup() {
 
   WiFi.mode(WIFI_AP_STA);
   esp_wifi_set_max_tx_power(78);
-  esp_wifi_set_protocol(WIFI_IF_STA, WIFI_PROTOCOL_11B | WIFI_PROTOCOL_11G |
-                                         WIFI_PROTOCOL_11N | WIFI_PROTOCOL_LR);
+  esp_wifi_set_protocol(WIFI_IF_STA,
+                        WIFI_PROTOCOL_11B | WIFI_PROTOCOL_11G |
+                        WIFI_PROTOCOL_11N | WIFI_PROTOCOL_LR);
 
   Serial.print("SoftAP IP: ");
   Serial.println(WiFi.softAPIP());
@@ -164,9 +187,7 @@ void setup() {
 
 void loop() {
   cu.process();
-
-  char buf[10];
-  cu.rower_data_receive(buf, sizeof(buf));
+  forwardPhoneMessagesToRower();
 
   unsigned long now = millis();
   float angles[MAX_SEATS] = {0};
