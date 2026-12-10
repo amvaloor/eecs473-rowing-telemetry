@@ -1,5 +1,6 @@
 #include "central_unit.h"
 #include "IPAddress.h"
+#include "rowing_protocol.h"
 #include "rowing_softap.h"
 #include <Arduino.h>
 #include <WiFi.h>
@@ -11,7 +12,7 @@
 namespace {
 constexpr uint8_t DEFAULT_WIFI_CHANNEL = 1;
 constexpr uint16_t TELEMETRY_UDP_PORT = 12345;
-constexpr size_t MAX_OAR_NODES = 8;
+constexpr size_t MAX_OAR_NODES = Rowing::MAX_ROWERS;
 constexpr unsigned long PACKET_STALE_MS = 1000;
 
 bool isValidMac(const uint8_t *mac) {
@@ -175,7 +176,7 @@ bool CentralUnit::get_all_packets(OarTelemetry *ps, uint32_t size) {
     if (s_seatSlots[i].hasPacket) {
       ps[i] = s_seatSlots[i].telemetry;
     } else {
-      memset(&ps[i], 0, sizeof(OarTelemetry));
+      ps[i] = OarTelemetry{};
     }
   }
   return true;
@@ -350,13 +351,241 @@ bool CentralUnit::rower_data_send(const float angles[MAX_ROWERS],
     return udpOk;
   }
 
-  if (pos > ESP_NOW_MAX_DATA_LEN) {
-    return false;
+  if (pos <= ESP_NOW_MAX_DATA_LEN) {
+    esp_err_t err = esp_now_send(s_coachPeer.mac,
+                                 reinterpret_cast<const uint8_t *>(jsonbuf), pos);
+    return (err == ESP_OK);
   }
 
-  esp_err_t err = esp_now_send(s_coachPeer.mac,
-                               reinterpret_cast<const uint8_t *>(jsonbuf), pos);
-  return (err == ESP_OK);
+  // Too big for one ESP-NOW frame (about 6+ rowers): send several complete
+  // JSON objects, each with the boat position and a subset of the rowers.
+  // The app handles each line on its own, so this looks the same to it.
+  char head[64];
+  int headLen = snprintf(head, sizeof(head),
+                         "{\"latitude\":%.6f,\"longitude\":%.6f,\"rowers\":{",
+                         lat, lon);
+  if (headLen < 0 || static_cast<size_t>(headLen) >= sizeof(head)) {
+    return false;
+  }
+  static const char TAIL[] = "}}\n";
+  const size_t tailLen = sizeof(TAIL) - 1;
+
+  char frame[ESP_NOW_MAX_DATA_LEN];
+  size_t flen = 0;
+  bool frameHasRower = false;
+  bool ok = true;
+
+  auto flush = [&]() {
+    if (!frameHasRower) {
+      return;
+    }
+    memcpy(frame + flen, TAIL, tailLen);
+    esp_err_t err = esp_now_send(s_coachPeer.mac,
+                                 reinterpret_cast<const uint8_t *>(frame),
+                                 flen + tailLen);
+    ok = ok && (err == ESP_OK);
+    flen = 0;
+    frameHasRower = false;
+  };
+
+  for (int i = 0; i < static_cast<int>(MAX_ROWERS); i++) {
+    if (!active[i]) {
+      continue;
+    }
+    char entry[64];
+    int entryLen = snprintf(entry, sizeof(entry),
+                            "\"r%d\":{\"angle\":%.1f,\"force\":%.1f}", i + 1,
+                            angles[i], forces[i]);
+    if (entryLen < 0 || static_cast<size_t>(entryLen) >= sizeof(entry)) {
+      ok = false;
+      continue;
+    }
+    size_t need = (frameHasRower ? 1 : 0) + static_cast<size_t>(entryLen) + tailLen;
+    if (frameHasRower && flen + need > sizeof(frame)) {
+      flush();
+    }
+    if (!frameHasRower) {
+      memcpy(frame, head, headLen);
+      flen = static_cast<size_t>(headLen);
+    } else {
+      frame[flen++] = ',';
+    }
+    memcpy(frame + flen, entry, entryLen);
+    flen += static_cast<size_t>(entryLen);
+    frameHasRower = true;
+  }
+  flush();
+  return ok;
+}
+
+// ---------------------------------------------------------------------
+// Oar control: commands, status table, serial console
+// ---------------------------------------------------------------------
+
+static OarRecord g_oars[OAR_MAX_SEATS + 1];  // index = seat number
+volatile bool g_oarMonitor = false;
+volatile bool g_gpsDebug = true;  // GPS debug on by default while bringing up the GPS
+static const uint8_t OAR_BROADCAST[6] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
+
+const char *oarStateName(uint8_t s) {
+  switch (s) {
+    case OAR_NORMAL:      return "NORMAL";
+    case OAR_SEARCHING:   return "SEARCHING";
+    case OAR_OTA_JOINING: return "OTA_JOINING";
+    case OAR_OTA_READY:   return "OTA_READY";
+  }
+  return "?";
+}
+
+// Call once after esp_now_init().
+bool oarControlBegin() {
+  esp_now_peer_info_t p;
+  memset(&p, 0, sizeof(p));
+  memcpy(p.peer_addr, OAR_BROADCAST, 6);
+  p.channel = 0;  // current channel = the SoftAP's channel
+  // AP-only Central must send from the AP interface; in AP+STA mode use STA,
+  // matching how the Central's other ESP-NOW peers are registered.
+  p.ifidx = (WiFi.getMode() == WIFI_MODE_AP) ? WIFI_IF_AP : WIFI_IF_STA;
+  p.encrypt = false;
+  esp_err_t err = esp_now_add_peer(&p);
+  if (err != ESP_OK && err != ESP_ERR_ESPNOW_EXIST) {
+    Serial.printf("oarControl: failed to add broadcast peer (%d)\n", err);
+    return false;
+  }
+  Serial.printf("oarControl ready on channel %d. Central STA MAC %s / AP MAC %s\n",
+                WiFi.channel(), WiFi.macAddress().c_str(), WiFi.softAPmacAddress().c_str());
+  Serial.println("Type 'help' for oar commands.");
+  return true;
+}
+
+// Broadcast a command. Broadcasts aren't ACKed, so it's repeated;
+// the oar ignores repeats with the same seq.
+void oarSendCommand(uint8_t seat, RowingCommand cmd, uint16_t arg) {
+  static uint8_t seq = 0;
+  seq++;
+  rowing_command_t c;
+  c.magic = ROWING_MAGIC;
+  c.type = MSG_COMMAND;
+  c.target_seat = seat;
+  c.cmd = cmd;
+  c.seq = seq;
+  c.arg = arg;
+  for (int i = 0; i < 5; i++) {
+    esp_now_send(OAR_BROADCAST, (const uint8_t *)&c, sizeof(c));
+    delay(30);
+  }
+}
+
+// Returns true if the packet was an oar status packet (caller should stop there).
+bool oarControlHandlePacket(const uint8_t *mac, const uint8_t *data, int len) {
+  if (len != sizeof(rowing_status_t)) return false;
+  rowing_status_t s;
+  memcpy(&s, data, sizeof(s));
+  if (s.magic != ROWING_MAGIC || s.type != MSG_STATUS) return false;
+  if (s.seat == 0 || s.seat > OAR_MAX_SEATS) return true;
+
+  OarRecord &r = g_oars[s.seat];
+  bool changed = !r.seen || r.status.state != s.state || r.status.flags != s.flags ||
+                 strncmp(r.status.fw_version, s.fw_version, sizeof(s.fw_version)) != 0;
+  r.seen = true;
+  r.lastSeenMs = millis();
+  memcpy(r.mac, mac, 6);
+  r.status = s;
+
+  // NOTE: runs in the Wi-Fi task; short prints only on change.
+  if (changed) {
+    char fw[17] = {0};
+    memcpy(fw, s.fw_version, 16);
+    if (s.state == OAR_OTA_READY) {
+      Serial.printf("Seat %u READY for OTA at %s (oar-seat-%u.local), fw %s\n",
+                    s.seat, IPAddress(s.ip).toString().c_str(), s.seat, fw);
+    } else {
+      Serial.printf("Seat %u -> %s, fw %s%s%s%s\n", s.seat, oarStateName(s.state), fw,
+                    (s.flags & OAR_FLAG_TRIAL) ? " [TRIAL]" : "",
+                    (s.flags & OAR_FLAG_ROLLED_BACK) ? " [ROLLED BACK]" : "",
+                    (s.flags & OAR_FLAG_IMU_TARED) ? " [IMU TARED]" : " [IMU UNTARED]");
+    }
+  }
+  return true;
+}
+
+void oarPrintTable() {
+  Serial.println("Seat | MAC               | State       | FW               | IP              | Ch | Last seen | Flags");
+  bool any = false;
+  for (int seat = 1; seat <= OAR_MAX_SEATS; seat++) {
+    OarRecord &r = g_oars[seat];
+    if (!r.seen) continue;
+    any = true;
+    char fw[17] = {0};
+    memcpy(fw, r.status.fw_version, 16);
+    Serial.printf("%4d | %02x:%02x:%02x:%02x:%02x:%02x | %-11s | %-16s | %-15s | %2u | %6lus ago | %s%s%s\n",
+                  seat, r.mac[0], r.mac[1], r.mac[2], r.mac[3], r.mac[4], r.mac[5],
+                  oarStateName(r.status.state), fw,
+                  r.status.state == OAR_OTA_READY ? IPAddress(r.status.ip).toString().c_str() : "-",
+                  r.status.channel, (millis() - r.lastSeenMs) / 1000,
+                  (r.status.flags & OAR_FLAG_TRIAL) ? "TRIAL " : "",
+                  (r.status.flags & OAR_FLAG_ROLLED_BACK) ? "ROLLED_BACK " : "",
+                  (r.status.flags & OAR_FLAG_IMU_TARED) ? "" : "IMU_UNTARED");
+  }
+  if (!any) Serial.println("  (no oar status packets received yet)");
+}
+
+// Serial console. Commands (seat = number or "all"):
+//   ota <seat> [seconds]   open OTA window (default 300 s)
+//   exit <seat>            close OTA window
+//   reboot <seat>
+//   tare <seat> [imu|force] zero IMU angles and/or force (default both)
+//   status                 print oar table
+//   mon                   toggle per-packet telemetry printing
+//   gps [on|off]          toggle GPS debug printing
+void oarControlConsole(Stream &io) {
+  static char line[48];
+  static uint8_t n = 0;
+  while (io.available()) {
+    char ch = io.read();
+    if (ch != '\n' && ch != '\r') {
+      if (n < sizeof(line) - 1) line[n++] = ch;
+      continue;
+    }
+    if (n == 0) continue;
+    line[n] = 0;
+    n = 0;
+
+    char verb[12] = {0}, who[8] = {0}, extra[8] = {0};
+    int parts = sscanf(line, "%11s %7s %7s", verb, who, extra);
+    unsigned arg = (unsigned)atoi(extra);
+    uint8_t seat = (strcmp(who, "all") == 0) ? ROWING_SEAT_ALL : (uint8_t)atoi(who);
+
+    if (strcmp(verb, "status") == 0) {
+      oarPrintTable();
+    } else if (strcmp(verb, "gps") == 0) {
+      if (strcmp(who, "on") == 0) g_gpsDebug = true;
+      else if (strcmp(who, "off") == 0) g_gpsDebug = false;
+      else g_gpsDebug = !g_gpsDebug;
+      io.printf("GPS debug %s\n", g_gpsDebug ? "ON" : "OFF");
+    } else if (strcmp(verb, "mon") == 0) {
+      g_oarMonitor = !g_oarMonitor;
+      io.printf("Telemetry monitor %s\n", g_oarMonitor ? "ON" : "OFF");
+    } else if (parts >= 2 && seat != 0 && strcmp(verb, "ota") == 0) {
+      oarSendCommand(seat, CMD_ENTER_OTA, (uint16_t)arg);
+      io.printf("Sent ENTER_OTA to %s\n", who);
+    } else if (parts >= 2 && seat != 0 && strcmp(verb, "exit") == 0) {
+      oarSendCommand(seat, CMD_EXIT_OTA);
+      io.printf("Sent EXIT_OTA to %s\n", who);
+    } else if (parts >= 2 && seat != 0 && strcmp(verb, "tare") == 0) {
+      uint16_t what = TARE_IMU | TARE_FORCE;
+      if (strcmp(extra, "imu") == 0) what = TARE_IMU;
+      else if (strcmp(extra, "force") == 0) what = TARE_FORCE;
+      oarSendCommand(seat, CMD_TARE, what);
+      io.printf("Sent TARE (%s) to %s\n", what == TARE_IMU ? "imu" : what == TARE_FORCE ? "force" : "imu+force", who);
+    } else if (parts >= 2 && seat != 0 && strcmp(verb, "reboot") == 0) {
+      oarSendCommand(seat, CMD_REBOOT);
+      io.printf("Sent REBOOT to %s\n", who);
+    } else {
+      io.println("Commands: ota <seat|all> [seconds] | exit <seat|all> | reboot <seat|all> | "
+                 "tare <seat|all> [imu|force] | status | mon | gps [on|off]");
+    }
+  }
 }
 
 } // namespace Rowing

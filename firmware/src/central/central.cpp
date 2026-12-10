@@ -4,28 +4,35 @@
 #include <esp_wifi.h>
 #include <TinyGPSPlus.h>
 #include <cstring>
-#include "central_unit.h"
+#include "central_unit.h"  // CentralUnit + oar control (OTA/reboot commands, status table, serial console)
 #include "rowing_imu.h"
+#include "rowing_protocol.h"      // shared packet formats (struct_message, commands, status)
 
 constexpr int MAX_SEATS = static_cast<int>(Rowing::MAX_ROWERS);
 constexpr unsigned long SEAT_TIMEOUT_MS = 1000;
-constexpr bool ENABLE_COACH_SEND = false;
 
-static const int GPS_RX_PIN = 16; // Connect to GPS TX
-static const int GPS_TX_PIN = 17; // Connect to GPS RX
-static const unsigned long GPS_STATUS_INTERVAL_MS = 5000;
-static const unsigned long TELEMETRY_SEND_INTERVAL_MS = 100;
-
-TinyGPSPlus gps;
+// --- GPS (TinyGPSPlus on UART2, 9600 baud NMEA) ---
+constexpr int GPS_RX_PIN = 16;  // ESP32 RX <- GPS TX
+constexpr int GPS_TX_PIN = 17;  // ESP32 TX -> GPS RX
+constexpr uint32_t GPS_BAUD = 9600;
+constexpr unsigned long GPS_FIX_MAX_AGE_MS = 3000;     // older fix -> treat as no fix
+constexpr unsigned long GPS_STATUS_INTERVAL_MS = 5000; // serial status line period
+// Set to true once COACH_MAC below holds the coach unit's STA MAC.
+constexpr bool ENABLE_COACH_SEND = true;
 
 struct RegisteredRower {
   int seat_number;
   uint8_t mac[6];
 };
 
-constexpr uint8_t COACH_MAC[6] = {0x48, 0xAF, 0xF3, 0x6A, 0xB4, 0xCC};
+// Coach unit's STA MAC (the coach prints "Coach STA MAC: ..." at boot).
+// NOTE: this placeholder is the same MAC the oars use for the Central itself,
+// so replace it with the coach's real MAC before enabling ENABLE_COACH_SEND.
+constexpr uint8_t COACH_MAC[6] = {0x48, 0xAF, 0xF3, 0x6A, 0x72, 0xF4};
 
-// Register known rowers by MAC address and seat number (1..8)
+// Register known rowers by MAC address and seat number (1..8).
+// Use the oar's STA MAC (printed by the oar at boot, and shown in the
+// 'status' table once the oar sends status packets).
 constexpr RegisteredRower REGISTERED_ROWERS[] = {
   {1, {0x38, 0x3e, 0x51, 0x49, 0x31, 0x04}}, // Seat 1 -> r1
   // Add seats 2..8 below as needed:
@@ -35,22 +42,25 @@ constexpr RegisteredRower REGISTERED_ROWERS[] = {
 constexpr size_t NUM_REGISTERED_ROWERS =
     sizeof(REGISTERED_ROWERS) / sizeof(REGISTERED_ROWERS[0]);
 
-// Must match the sender's over-the-air packet layout (no seat_number in payload)
-typedef struct struct_message {
+// Older oar firmware sent telemetry without seat_number (20 bytes).
+// Current oar firmware sends struct_message from rowing_protocol.h (24 bytes).
+// Both are accepted; the seat always comes from the sender's MAC.
+typedef struct legacy_struct_message {
   float accZ;
   float gyroY;
-  float x_angle; // blade feather angle (IMU Y-axis)
-  float y_angle; // catch/finish angle (IMU Z-axis)
+  float x_angle; // feather: blade twist about the shaft (IMU X-axis)
+  float y_angle; // sweep: catch/finish angle about vertical (IMU Y-axis)
   float force;   // blade force (lbs)
-} struct_message;
+} legacy_struct_message;
 
 struct SeatState {
-  struct_message data{};
+  legacy_struct_message data{};  // telemetry fields only
   unsigned long lastSeenMs = 0;
   bool active = false;
 };
 
 SeatState seats[MAX_SEATS];
+TinyGPSPlus gps;
 Rowing::CentralUnit cu("RowingTelemetry", "RowingPassword");
 
 int findSeatIndexByMac(const uint8_t *mac) {
@@ -67,26 +77,65 @@ int findSeatIndexByMac(const uint8_t *mac) {
   return -1;
 }
 
-// Callback when ESP-NOW data arrives
+// Parse either telemetry format into the legacy (fields-only) layout.
+bool decodeTelemetry(const uint8_t *data, int len, legacy_struct_message &out) {
+  if (len == static_cast<int>(sizeof(struct_message))) {
+    struct_message m{};
+    memcpy(&m, data, sizeof(m));
+    out.accZ = m.accZ;
+    out.gyroY = m.gyroY;
+    out.x_angle = m.x_angle;
+    out.y_angle = m.y_angle;
+    out.force = m.force;
+    return true;
+  }
+  if (len == static_cast<int>(sizeof(legacy_struct_message))) {
+    memcpy(&out, data, sizeof(out));
+    return true;
+  }
+  return false;
+}
+
+// Callback when ESP-NOW data arrives.
+// Arduino-ESP32 3.x (ESP-IDF 5) passes esp_now_recv_info_t; 2.x (ESP-IDF 4,
+// which the stock PlatformIO espressif32 platform uses) passes the sender MAC.
+static void handleEspNowRecv(const uint8_t *src_addr, const uint8_t *incomingData, int len);
+
+#if ESP_ARDUINO_VERSION >= ESP_ARDUINO_VERSION_VAL(3, 0, 0)
 void OnDataRecv(const esp_now_recv_info_t *info, const uint8_t *incomingData, int len) {
-  if (info == nullptr || info->src_addr == nullptr || incomingData == nullptr) {
+  handleEspNowRecv(info != nullptr ? info->src_addr : nullptr, incomingData, len);
+}
+#else
+void OnDataRecv(const uint8_t *mac, const uint8_t *incomingData, int len) {
+  handleEspNowRecv(mac, incomingData, len);
+}
+#endif
+
+static void handleEspNowRecv(const uint8_t *src_addr, const uint8_t *incomingData, int len) {
+  if (src_addr == nullptr || incomingData == nullptr) {
     return;
   }
 
-  int idx = findSeatIndexByMac(info->src_addr);
+  // Oar status packets (state / IP / firmware version). Accepted from any
+  // MAC so unregistered oars still show up in the 'status' table.
+  if (Rowing::oarControlHandlePacket(src_addr, incomingData, len)) {
+    return;
+  }
+
+  int idx = findSeatIndexByMac(src_addr);
   if (idx < 0) {
     // Unrecognized MAC address: discard packet
     return;
   }
 
-  if (len != static_cast<int>(sizeof(struct_message))) {
-    Serial.printf("Seat %d unexpected byte count: %d (expected %u)\n",
-                  idx + 1, len, static_cast<unsigned>(sizeof(struct_message)));
+  legacy_struct_message incoming{};
+  if (!decodeTelemetry(incomingData, len, incoming)) {
+    Serial.printf("Seat %d unexpected byte count: %d (expected %u or %u)\n",
+                  idx + 1, len,
+                  static_cast<unsigned>(sizeof(struct_message)),
+                  static_cast<unsigned>(sizeof(legacy_struct_message)));
     return;
   }
-
-  struct_message incoming{};
-  memcpy(&incoming, incomingData, sizeof(incoming));
 
   seats[idx].data = incoming;
   seats[idx].lastSeenMs = millis();
@@ -94,16 +143,33 @@ void OnDataRecv(const esp_now_recv_info_t *info, const uint8_t *incomingData, in
 
   Rowing::OarTelemetry telemetry{};
   telemetry.force = incoming.force;
-  telemetry.angle = incoming.y_angle;
-  cu.ingest_oar_packet(info->src_addr, telemetry);
+  telemetry.angle = incoming.y_angle;  // sweep (catch/finish)
+  cu.ingest_oar_packet(src_addr, telemetry);
 
-  Serial.printf("Seat r%d | Force: %.2f | AngleY: %.2f | GyroY: %.2f\n",
-                idx + 1, incoming.force, incoming.y_angle, incoming.gyroY);
+  // Per-packet printing floods Serial at 50 Hz per oar; toggle with 'mon'.
+  if (Rowing::g_oarMonitor) {
+    Serial.printf("Seat r%d | Force: %.2f | Sweep: %.2f | Feather: %.2f | GyroY: %.2f\n",
+                  idx + 1, incoming.force, incoming.y_angle, incoming.x_angle, incoming.gyroY);
+  }
 }
 
 // Callback when an ESP-NOW packet is sent
+static void handleEspNowSent(const uint8_t *mac_addr, esp_now_send_status_t status);
+
+#if ESP_ARDUINO_VERSION >= ESP_ARDUINO_VERSION_VAL(3, 0, 0)
 void OnDataSent(const wifi_tx_info_t *tx_info, esp_now_send_status_t status) {
-  const uint8_t *mac_addr = (tx_info != nullptr) ? tx_info->des_addr : nullptr;
+  handleEspNowSent(tx_info != nullptr ? tx_info->des_addr : nullptr, status);
+}
+#else
+void OnDataSent(const uint8_t *mac_addr, esp_now_send_status_t status) {
+  handleEspNowSent(mac_addr, status);
+}
+#endif
+
+static void handleEspNowSent(const uint8_t *mac_addr, esp_now_send_status_t status) {
+  if (!Rowing::g_oarMonitor && status == ESP_NOW_SEND_SUCCESS) {
+    return;  // only report failures unless monitoring
+  }
   char macStr[18] = "00:00:00:00:00:00";
 
   if (mac_addr != nullptr) {
@@ -154,45 +220,49 @@ void forwardPhoneMessagesToRower() {
   }
 }
 
-void processGps(unsigned long now, unsigned long &lastStatusPrint,
-                double &lastValidLat, double &lastValidLon, bool &hasFix) {
+// Feed every byte waiting on UART2 to the NMEA parser. Never blocks: the
+// UART buffers in the background and this drains only what has arrived.
+// Sets lat/lon to the current fix, or 0,0 (the app's "no fix") when there is
+// none or it is older than GPS_FIX_MAX_AGE_MS.
+void serviceGps(double &lat, double &lon) {
   while (Serial2.available() > 0) {
     gps.encode(Serial2.read());
   }
 
-  if (gps.location.isUpdated() && gps.location.isValid()) {
-    lastValidLat = gps.location.lat();
-    lastValidLon = gps.location.lng();
-    hasFix = true;
-    lastStatusPrint = now;
+  bool hasFix = gps.location.isValid() && gps.location.age() < GPS_FIX_MAX_AGE_MS;
+  lat = hasFix ? gps.location.lat() : 0.0;
+  lon = hasFix ? gps.location.lng() : 0.0;
 
-    Serial.printf("%.6f   %.6f   %02u:%02u:%02u   %u\n",
-                  lastValidLat,
-                  lastValidLon,
-                  gps.time.isValid() ? gps.time.hour() : 0,
-                  gps.time.isValid() ? gps.time.minute() : 0,
-                  gps.time.isValid() ? gps.time.second() : 0,
-                  gps.satellites.isValid() ? gps.satellites.value() : 0);
-  } else if (now - lastStatusPrint >= GPS_STATUS_INTERVAL_MS) {
-    lastStatusPrint = now;
-    if (gps.charsProcessed() < 10) {
-      Serial.println("No GPS data received - check GPS TX -> GPIO 16 wiring and 5V power.");
-    } else {
-      Serial.printf("GPS connected (%lu valid sentences), waiting for satellite fix...\n",
-                    gps.passedChecksum());
-    }
+  // Status on Serial: on fix gained/lost, then every few seconds. Kept sparse
+  // so it doesn't bury the oar console.
+  static bool lastHasFix = false;
+  static unsigned long lastPrint = 0;
+  unsigned long now = millis();
+  if (hasFix == lastHasFix && now - lastPrint < GPS_STATUS_INTERVAL_MS) {
+    return;
+  }
+  lastHasFix = hasFix;
+  lastPrint = now;
+
+  if (hasFix) {
+    Serial.printf("GPS fix: %.6f, %.6f | %02u:%02u:%02u UTC | %lu sats\n", lat, lon,
+                  gps.time.hour(), gps.time.minute(), gps.time.second(),
+                  static_cast<unsigned long>(gps.satellites.value()));
+  } else if (gps.charsProcessed() < 10) {
+    Serial.println("GPS: no data - check GPS TX -> GPIO 16 wiring and 5V power.");
+  } else {
+    Serial.printf("GPS: connected (%lu valid sentences), waiting for satellite fix...\n",
+                  static_cast<unsigned long>(gps.passedChecksum()));
   }
 }
 
 void setup() {
   Serial.begin(115200);
-  Serial2.begin(9600, SERIAL_8N1, GPS_RX_PIN, GPS_TX_PIN);
+  Serial2.begin(GPS_BAUD, SERIAL_8N1, GPS_RX_PIN, GPS_TX_PIN);
   delay(1500);
 
-  Serial.println("ESP32 TinyGPSPlus Reader Started");
-  Serial.println("Latitude    Longitude    UTC Time   Satellites");
-
   WiFi.mode(WIFI_AP_STA);
+  WiFi.setSleep(false);  // keep the radio awake: oars rely on ACKs and commands
   esp_wifi_set_max_tx_power(78);
   esp_wifi_set_protocol(WIFI_IF_STA,
                         WIFI_PROTOCOL_11B | WIFI_PROTOCOL_11G |
@@ -214,6 +284,8 @@ void setup() {
   Serial.println(WiFi.softAPIP());
   Serial.print("Central STA MAC: ");
   Serial.println(WiFi.macAddress());
+  Serial.print("Central AP MAC: ");
+  Serial.println(WiFi.softAPmacAddress());
   Serial.print("Central Wi-Fi Channel: ");
   Serial.println(cu.get_chan());
 
@@ -232,25 +304,30 @@ void setup() {
   for (size_t i = 0; i < NUM_REGISTERED_ROWERS; i++) {
     addEspNowPeer(REGISTERED_ROWERS[i].mac, ch);
   }
+
+  // Broadcast peer for oar commands (ota / exit / reboot)
+  Rowing::oarControlBegin();
 }
 
 void loop() {
-  unsigned long now = millis();
-  static unsigned long lastStatusPrint = 0;
-  static double lastValidLat = 0.0;
-  static double lastValidLon = 0.0;
-  static bool hasFix = false;
+  double gpsLat = 0.0;
+  double gpsLon = 0.0;
+  serviceGps(gpsLat, gpsLon);
 
-  processGps(now, lastStatusPrint, lastValidLat, lastValidLon, hasFix);
   cu.process();
   forwardPhoneMessagesToRower();
+  Rowing::oarControlConsole();  // serial: ota <seat|all> [s] | exit | reboot | status | mon
 
+  unsigned long now = millis();
   float angles[MAX_SEATS] = {0};
   float forces[MAX_SEATS] = {0};
   bool active[MAX_SEATS] = {false};
 
   for (int i = 0; i < MAX_SEATS; i++) {
-    if (seats[i].active && (now - seats[i].lastSeenMs > SEAT_TIMEOUT_MS)) {
+    // lastSeenMs is written by the ESP-NOW receive callback and can be newer than
+    // `now`; a signed difference keeps that from wrapping into a false timeout.
+    if (seats[i].active &&
+        (int32_t)(now - seats[i].lastSeenMs) > (int32_t)SEAT_TIMEOUT_MS) {
       seats[i].active = false;
     }
     if (seats[i].active) {
@@ -261,10 +338,8 @@ void loop() {
   }
 
   static unsigned long lastSend = 0;
-  if (now - lastSend >= TELEMETRY_SEND_INTERVAL_MS) {
+  if (now - lastSend >= 100) {
     lastSend = now;
-    double outLat = hasFix ? lastValidLat : 0.0;
-    double outLon = hasFix ? lastValidLon : 0.0;
-    cu.rower_data_send(angles, forces, active, outLat, outLon);
+    cu.rower_data_send(angles, forces, active, gpsLat, gpsLon);
   }
 }

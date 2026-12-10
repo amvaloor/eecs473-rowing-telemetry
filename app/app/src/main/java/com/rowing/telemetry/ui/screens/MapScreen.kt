@@ -45,6 +45,7 @@ fun MapMode(
     modifier: Modifier = Modifier.Companion,
     position: GeoPoint? = null,
     onOuting: Boolean = false,
+    showingBoat: Boolean = onOuting,
     outingPath: List<GeoPoint> = emptyList(),
     toggleMap: () -> Unit = {},
 ) {
@@ -138,7 +139,7 @@ fun MapMode(
                     marker.position = position
 
                     val iconRes =
-                        if (onOuting) R.drawable.ic_navigation else R.drawable.ic_smartphone
+                        if (showingBoat) R.drawable.ic_navigation else R.drawable.ic_smartphone
                     marker.icon = ContextCompat.getDrawable(context, iconRes)
                 } else {
                     marker.isEnabled = false

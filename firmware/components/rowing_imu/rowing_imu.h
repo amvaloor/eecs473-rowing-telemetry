@@ -39,9 +39,9 @@ private:
   Quaternion refQuatInv{1.0f, 0.0f, 0.0f, 0.0f}; // Inverse quaternion at zero position
 
   // Calculated relative oar angles (degrees)
-  float sweep{0.0f};     // Horizontal stroke arc (Yaw)
-  float elevation{0.0f}; // Vertical blade depth (Pitch)
-  float feather{0.0f};   // Blade twist (Roll)
+  float sweep{0.0f};     // Horizontal stroke arc (about IMU Y, vertical)
+  float elevation{0.0f}; // Vertical blade depth (about IMU Z, across the shaft)
+  float feather{0.0f};   // Blade twist (about IMU X, along the shaft)
 
   // Sensor value struct
   sh2_SensorValue_t sensorValue;
@@ -89,19 +89,19 @@ public:
   void tare();
 
   /**
-   * @brief Gets horizontal oar stroke arc relative to tare position (Yaw)
+   * @brief Gets horizontal oar stroke arc relative to tare position (about IMU Y)
    * @return Sweep angle in degrees
    */
   float get_sweep() const;
 
   /**
-   * @brief Gets vertical oar depth relative to tare position (Pitch)
+   * @brief Gets vertical oar depth relative to tare position (about IMU Z)
    * @return Elevation angle in degrees
    */
   float get_elevation() const;
 
   /**
-   * @brief Gets oar blade twist relative to tare position (Roll)
+   * @brief Gets oar blade twist relative to tare position (about IMU X)
    * @return Feather angle in degrees
    */
   float get_feather() const;

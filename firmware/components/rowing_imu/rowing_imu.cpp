@@ -77,39 +77,48 @@ namespace Rowing {
         return newData;
     }
 
-    void IMU::tare() {
-        refQuatInv.w =  currentQuat.w;
-        refQuatInv.x = -currentQuat.x;
-        refQuatInv.y = -currentQuat.y;
-        refQuatInv.z = -currentQuat.z;
 
-        calculateOarAngles();
+
+    void IMU::tare() {
+    // Store the conjugate (inverse) of the current unit quaternion
+    refQuatInv = Quaternion(
+        currentQuat.w,
+        -currentQuat.x,
+        -currentQuat.y,
+        -currentQuat.z
+    );
+
+    // Immediately recompute angles so feather/elevation/sweep snap to 0.0
+    calculateOarAngles();
     }
 
     void IMU::calculateOarAngles() {
-        // Q_rel = refQuatInv * currentQuat
-        float w = refQuatInv.w * currentQuat.w - refQuatInv.x * currentQuat.x - refQuatInv.y * currentQuat.y - refQuatInv.z * currentQuat.z;
-        float x = refQuatInv.w * currentQuat.x + refQuatInv.x * currentQuat.w + refQuatInv.y * currentQuat.z - refQuatInv.z * currentQuat.y;
-        float y = refQuatInv.w * currentQuat.y - refQuatInv.x * currentQuat.z + refQuatInv.y * currentQuat.w + refQuatInv.z * currentQuat.x;
-        float z = refQuatInv.w * currentQuat.z + refQuatInv.x * currentQuat.y - refQuatInv.y * currentQuat.x + refQuatInv.z * currentQuat.w;
+    // Relative rotation in the oar's local frame: q_rel = refQuatInv * currentQuat
+    float w = refQuatInv.w * currentQuat.w - refQuatInv.x * currentQuat.x - refQuatInv.y * currentQuat.y - refQuatInv.z * currentQuat.z;
+    float x = refQuatInv.w * currentQuat.x + refQuatInv.x * currentQuat.w + refQuatInv.y * currentQuat.z - refQuatInv.z * currentQuat.y;
+    float y = refQuatInv.w * currentQuat.y - refQuatInv.x * currentQuat.z + refQuatInv.y * currentQuat.w + refQuatInv.z * currentQuat.x;
+    float z = refQuatInv.w * currentQuat.z + refQuatInv.x * currentQuat.y - refQuatInv.y * currentQuat.x + refQuatInv.z * currentQuat.w;
 
-        // Yaw (Sweep angle)
-        float siny_cosp = 2.0f * (w * z + x * y);
-        float cosy_cosp = 1.0f - 2.0f * (y * y + z * z);
-        sweep = std::atan2(siny_cosp, cosy_cosp) * (180.0f / M_PI);
+    // Oar mounting (IMU board flat against the shaft):
+    //   IMU Y = vertical (oarlock pin) -> sweep / catch-finish
+    //   IMU Z = board normal, horizontal and across the shaft -> elevation
+    //   IMU X = along the shaft -> feather (blade twist)
+    // Decompose q_rel as intrinsic Y-Z-X: R = Ry(sweep) * Rz(elevation) * Rx(feather).
+    // Feather is the last rotation, so it stays accurate even at ~90 deg.
 
-        // Pitch (Elevation)
-        float sinp = 2.0f * (w * y - z * x);
-        if (std::abs(sinp) >= 1.0f) {
-            elevation = std::copysign(90.0f, sinp);
-        } else {
-            elevation = std::asin(sinp) * (180.0f / M_PI);
-        }
+    // Sweep: rotation about Y. atan2(-R20, R00)
+    sweep = atan2f(2.0f * (w * y - x * z), 1.0f - 2.0f * (y * y + z * z)) * RAD_TO_DEG;
 
-        // Roll (Feathering)
-        float sinr_cosp = 2.0f * (w * x + y * z);
-        float cosr_cosp = 1.0f - 2.0f * (x * x + y * y);
-        feather = std::atan2(sinr_cosp, cosr_cosp) * (180.0f / M_PI);
+    // Elevation: rotation about Z. asin(R10)
+    float sinp = 2.0f * (x * y + w * z);
+    if (fabsf(sinp) >= 1.0f) {
+        elevation = copysignf(90.0f, sinp);
+    } else {
+        elevation = asinf(sinp) * RAD_TO_DEG;
+    }
+
+    // Feather: rotation about X (shaft axis). atan2(-R12, R11)
+    feather = atan2f(2.0f * (w * x - y * z), 1.0f - 2.0f * (x * x + z * z)) * RAD_TO_DEG;
     }
 
     float IMU::get_sweep() const { return sweep; }
