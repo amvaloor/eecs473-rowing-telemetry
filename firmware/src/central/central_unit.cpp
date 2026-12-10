@@ -313,7 +313,7 @@ bool CentralUnit::rower_data_send(const float angles[MAX_ROWERS],
 
   int written =
       snprintf(jsonbuf + pos, sizeof(jsonbuf) - pos,
-               "{\"latitude\":%.4f,\"longitude\":%.4f,\"rowers\":{", lat, lon);
+               "{\"latitude\":%.6f,\"longitude\":%.6f,\"rowers\":{", lat, lon);
   if (written < 0 || pos + static_cast<size_t>(written) >= sizeof(jsonbuf)) {
     return false;
   }
@@ -351,13 +351,71 @@ bool CentralUnit::rower_data_send(const float angles[MAX_ROWERS],
     return udpOk;
   }
 
-  if (pos > ESP_NOW_MAX_DATA_LEN) {
-    return false;
+  if (pos <= ESP_NOW_MAX_DATA_LEN) {
+    esp_err_t err = esp_now_send(s_coachPeer.mac,
+                                 reinterpret_cast<const uint8_t *>(jsonbuf), pos);
+    return (err == ESP_OK);
   }
 
-  esp_err_t err = esp_now_send(s_coachPeer.mac,
-                               reinterpret_cast<const uint8_t *>(jsonbuf), pos);
-  return (err == ESP_OK);
+  // Too big for one ESP-NOW frame (about 6+ rowers): send several complete
+  // JSON objects, each with the boat position and a subset of the rowers.
+  // The app handles each line on its own, so this looks the same to it.
+  char head[64];
+  int headLen = snprintf(head, sizeof(head),
+                         "{\"latitude\":%.6f,\"longitude\":%.6f,\"rowers\":{",
+                         lat, lon);
+  if (headLen < 0 || static_cast<size_t>(headLen) >= sizeof(head)) {
+    return false;
+  }
+  static const char TAIL[] = "}}\n";
+  const size_t tailLen = sizeof(TAIL) - 1;
+
+  char frame[ESP_NOW_MAX_DATA_LEN];
+  size_t flen = 0;
+  bool frameHasRower = false;
+  bool ok = true;
+
+  auto flush = [&]() {
+    if (!frameHasRower) {
+      return;
+    }
+    memcpy(frame + flen, TAIL, tailLen);
+    esp_err_t err = esp_now_send(s_coachPeer.mac,
+                                 reinterpret_cast<const uint8_t *>(frame),
+                                 flen + tailLen);
+    ok = ok && (err == ESP_OK);
+    flen = 0;
+    frameHasRower = false;
+  };
+
+  for (int i = 0; i < static_cast<int>(MAX_ROWERS); i++) {
+    if (!active[i]) {
+      continue;
+    }
+    char entry[64];
+    int entryLen = snprintf(entry, sizeof(entry),
+                            "\"r%d\":{\"angle\":%.1f,\"force\":%.1f}", i + 1,
+                            angles[i], forces[i]);
+    if (entryLen < 0 || static_cast<size_t>(entryLen) >= sizeof(entry)) {
+      ok = false;
+      continue;
+    }
+    size_t need = (frameHasRower ? 1 : 0) + static_cast<size_t>(entryLen) + tailLen;
+    if (frameHasRower && flen + need > sizeof(frame)) {
+      flush();
+    }
+    if (!frameHasRower) {
+      memcpy(frame, head, headLen);
+      flen = static_cast<size_t>(headLen);
+    } else {
+      frame[flen++] = ',';
+    }
+    memcpy(frame + flen, entry, entryLen);
+    flen += static_cast<size_t>(entryLen);
+    frameHasRower = true;
+  }
+  flush();
+  return ok;
 }
 
 // ---------------------------------------------------------------------

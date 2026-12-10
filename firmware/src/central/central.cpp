@@ -9,14 +9,18 @@
 
 constexpr int MAX_SEATS = static_cast<int>(Rowing::MAX_ROWERS);
 constexpr unsigned long SEAT_TIMEOUT_MS = 1000;
-constexpr bool ENABLE_COACH_SEND = false;
+// Set to true once COACH_MAC below holds the coach unit's STA MAC.
+constexpr bool ENABLE_COACH_SEND = true;
 
 struct RegisteredRower {
   int seat_number;
   uint8_t mac[6];
 };
 
-constexpr uint8_t COACH_MAC[6] = {0x48, 0xAF, 0xF3, 0x6A, 0xB4, 0xCC};
+// Coach unit's STA MAC (the coach prints "Coach STA MAC: ..." at boot).
+// NOTE: this placeholder is the same MAC the oars use for the Central itself,
+// so replace it with the coach's real MAC before enabling ENABLE_COACH_SEND.
+constexpr uint8_t COACH_MAC[6] = {0x48, 0xAF, 0xF3, 0x6A, 0x72, 0xF4};
 
 // Register known rowers by MAC address and seat number (1..8).
 // Use the oar's STA MAC (printed by the oar at boot, and shown in the
@@ -36,8 +40,8 @@ constexpr size_t NUM_REGISTERED_ROWERS =
 typedef struct legacy_struct_message {
   float accZ;
   float gyroY;
-  float x_angle; // blade feather angle (IMU Y-axis)
-  float y_angle; // catch/finish angle (IMU Z-axis)
+  float x_angle; // feather: blade twist about the shaft (IMU X-axis)
+  float y_angle; // sweep: catch/finish angle about vertical (IMU Y-axis)
   float force;   // blade force (lbs)
 } legacy_struct_message;
 
@@ -130,13 +134,13 @@ static void handleEspNowRecv(const uint8_t *src_addr, const uint8_t *incomingDat
 
   Rowing::OarTelemetry telemetry{};
   telemetry.force = incoming.force;
-  telemetry.angle = incoming.y_angle;
+  telemetry.angle = incoming.y_angle;  // sweep (catch/finish)
   cu.ingest_oar_packet(src_addr, telemetry);
 
   // Per-packet printing floods Serial at 50 Hz per oar; toggle with 'mon'.
   if (Rowing::g_oarMonitor) {
-    Serial.printf("Seat r%d | Force: %.2f | AngleY: %.2f | GyroY: %.2f\n",
-                  idx + 1, incoming.force, incoming.y_angle, incoming.gyroY);
+    Serial.printf("Seat r%d | Force: %.2f | Sweep: %.2f | Feather: %.2f | GyroY: %.2f\n",
+                  idx + 1, incoming.force, incoming.y_angle, incoming.x_angle, incoming.gyroY);
   }
 }
 
@@ -270,7 +274,10 @@ void loop() {
   bool active[MAX_SEATS] = {false};
 
   for (int i = 0; i < MAX_SEATS; i++) {
-    if (seats[i].active && (now - seats[i].lastSeenMs > SEAT_TIMEOUT_MS)) {
+    // lastSeenMs is written by the ESP-NOW receive callback and can be newer than
+    // `now`; a signed difference keeps that from wrapping into a false timeout.
+    if (seats[i].active &&
+        (int32_t)(now - seats[i].lastSeenMs) > (int32_t)SEAT_TIMEOUT_MS) {
       seats[i].active = false;
     }
     if (seats[i].active) {

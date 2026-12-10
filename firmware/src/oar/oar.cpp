@@ -44,7 +44,7 @@ const char   *OTA_PASSWORD     = "rowing-ota";
 
 // MAC of the Central interface that's actually up. If the Central runs only
 // as an access point, this is the Central's WiFi.softAPmacAddress().
-uint8_t centralAddress[] = {0x48, 0xAF, 0xF3, 0x6A, 0x72, 0xF4};  // verify
+uint8_t centralAddress[] = {0x48, 0xAF, 0xF3, 0x6A, 0xB4, 0xCC};  // verify
 
 // --- Timing / safety tuning ---
 const uint32_t WDT_TIMEOUT_S        = 10;      // loop must check in this often
@@ -224,7 +224,10 @@ void serviceChannel() {
 
   if (radioState == OAR_NORMAL) {
     if (WiFi.channel() != currentChannel) lockChannel(currentChannel);  // self-heal drift
-    if (now - lastAckMs > NO_ACK_SEARCH_MS) {
+    // lastAckMs is written by the send callback in the Wi-Fi task, so it can be
+    // a few ms newer than `now`. Unsigned `now - lastAckMs` would then wrap to
+    // ~4 billion and trigger a false search; the signed difference goes negative.
+    if ((int32_t)(now - lastAckMs) > (int32_t)NO_ACK_SEARCH_MS) {
       radioState = OAR_SEARCHING;
       lastHopMs = now;
       Serial.println("No ACKs from Central - searching channels...");
@@ -327,6 +330,53 @@ void serviceOtaWindow() {
 }
 
 // =====================================================================
+//  Serial (USB) commands - works whenever the oar is plugged into a PC
+//
+//   t / T  - tare the load cell (oar must be unloaded)
+//   i / I  - tare the IMU (hold the oar at its reference angle first)
+//   a / A  - tare both load cell and IMU
+//   ?      - print this help
+// =====================================================================
+void serviceSerialCommands() {
+  while (Serial.available() > 0) {
+    char c = static_cast<char>(Serial.read());
+    switch (c) {
+      case 't': case 'T':
+        if (scaleReady) {
+          scale.tare();
+          Serial.println("Force tared (load cell zeroed).");
+        } else {
+          Serial.println("Load cell not ready.");
+        }
+        break;
+      case 'i': case 'I':
+        if (imuReady) {
+          imu.tare();
+          imuTared = true;
+          Serial.println("IMU tared (angles zeroed).");
+        } else {
+          Serial.println("IMU not ready.");
+        }
+        break;
+      case 'a': case 'A':
+        if (scaleReady) { scale.tare(); Serial.println("Force tared."); }
+        else             { Serial.println("Load cell not ready."); }
+        if (imuReady)   { imu.tare(); imuTared = true; Serial.println("IMU tared."); }
+        else             { Serial.println("IMU not ready."); }
+        break;
+      case '?':
+        Serial.println("USB tare commands:");
+        Serial.println("  t/T  - zero load cell (unload oar first)");
+        Serial.println("  i/I  - zero IMU angles (hold at reference angle first)");
+        Serial.println("  a/A  - zero both");
+        break;
+      default:
+        break;  // ignore newlines, CR, and anything else
+    }
+  }
+}
+
+// =====================================================================
 //  Commands from the Central
 // =====================================================================
 void serviceCommands() {
@@ -396,9 +446,9 @@ void readSensors() {
   if (imuReady) {
     if (imu.update()) {
       lastImuDataMs = millis();
-      // Same mapping as the original oar firmware:
-      //   x_angle = pitch (IMU y-axis), y_angle = yaw (IMU z-axis)
-      outgoingData.x_angle = imu.get_elevation();
+      //   x_angle = feather (blade twist, about the shaft / IMU x-axis)
+      //   y_angle = sweep   (catch/finish angle, about vertical / IMU y-axis)
+      outgoingData.x_angle = imu.get_feather();
       outgoingData.y_angle = imu.get_sweep();
       outgoingData.accZ = imu.get_accZ();
       outgoingData.gyroY = imu.get_gyroY();
@@ -515,6 +565,7 @@ void loop() {
   esp_task_wdt_reset();
 
   serviceCommands();
+  serviceSerialCommands();
   serviceOtaWindow();
   if (otaInProgress) return;  // upload running: nothing else touches the radio
   serviceChannel();
@@ -534,7 +585,7 @@ void loop() {
   if (millis() - lastStatus >= 1000) {
     lastStatus = millis();
     sendStatus();
-    Serial.printf("[%s ch%u | ESPNOW:%s | Seat:%u | IMU:%s] Force:%.2f lbs | Feather(x_ang):%.2f | Catch/Fin(y_ang):%.2f | accZ:%.2f | gyroY:%.2f\n",
+    Serial.printf("[%s ch%u | ESPNOW:%s | Seat:%u | IMU:%s] Force:%.2f lbs | Feather(x_ang):%.2f | Sweep(y_ang):%.2f | Elev:%.2f | accZ:%.2f | gyroY:%.2f\n",
                   stateName(radioState), currentChannel,
                   lastSendSuccess ? "ACK" : "NO_ACK",
                   SEAT_NUMBER,
@@ -542,6 +593,7 @@ void loop() {
                   outgoingData.force,
                   outgoingData.x_angle,
                   outgoingData.y_angle,
+                  imuReady ? imu.get_elevation() : 0.0f,
                   outgoingData.accZ,
                   outgoingData.gyroY);
   }

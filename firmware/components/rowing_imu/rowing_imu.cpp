@@ -99,23 +99,26 @@ namespace Rowing {
     float y = refQuatInv.w * currentQuat.y - refQuatInv.x * currentQuat.z + refQuatInv.y * currentQuat.w + refQuatInv.z * currentQuat.x;
     float z = refQuatInv.w * currentQuat.z + refQuatInv.x * currentQuat.y - refQuatInv.y * currentQuat.x + refQuatInv.z * currentQuat.w;
 
-    // Roll (X) -> Feather
-    float sinr_cosp = 2.0f * (w * x + y * z);
-    float cosr_cosp = 1.0f - 2.0f * (x * x + y * y);
-    feather = atan2f(sinr_cosp, cosr_cosp) * RAD_TO_DEG;
+    // Oar mounting (IMU board flat against the shaft):
+    //   IMU Y = vertical (oarlock pin) -> sweep / catch-finish
+    //   IMU Z = board normal, horizontal and across the shaft -> elevation
+    //   IMU X = along the shaft -> feather (blade twist)
+    // Decompose q_rel as intrinsic Y-Z-X: R = Ry(sweep) * Rz(elevation) * Rx(feather).
+    // Feather is the last rotation, so it stays accurate even at ~90 deg.
 
-    // Pitch (Y) -> Elevation
-    float sinp = 2.0f * (w * y - z * x);
+    // Sweep: rotation about Y. atan2(-R20, R00)
+    sweep = atan2f(2.0f * (w * y - x * z), 1.0f - 2.0f * (y * y + z * z)) * RAD_TO_DEG;
+
+    // Elevation: rotation about Z. asin(R10)
+    float sinp = 2.0f * (x * y + w * z);
     if (fabsf(sinp) >= 1.0f) {
         elevation = copysignf(90.0f, sinp);
     } else {
         elevation = asinf(sinp) * RAD_TO_DEG;
     }
 
-    // Yaw (Z) -> Sweep
-    float siny_cosp = 2.0f * (w * z + x * y);
-    float cosy_cosp = 1.0f - 2.0f * (y * y + z * z);
-    sweep = atan2f(siny_cosp, cosy_cosp) * RAD_TO_DEG;
+    // Feather: rotation about X (shaft axis). atan2(-R12, R11)
+    feather = atan2f(2.0f * (w * x - y * z), 1.0f - 2.0f * (x * x + z * z)) * RAD_TO_DEG;
     }
 
     float IMU::get_sweep() const { return sweep; }

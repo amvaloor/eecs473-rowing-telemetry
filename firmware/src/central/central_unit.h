@@ -16,7 +16,7 @@ constexpr size_t MAX_ROWERS = 8;
 /// Latest telemetry the central keeps for one seat.
 struct OarTelemetry {
   float force = 0.0f; // blade force (lbs)
-  float angle = 0.0f; // catch/finish angle (deg)
+  float angle = 0.0f; // sweep (catch/finish) angle (deg)
 };
 
 class CentralUnit {

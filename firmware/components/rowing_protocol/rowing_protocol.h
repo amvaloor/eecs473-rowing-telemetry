@@ -17,8 +17,8 @@ typedef struct struct_message {
   int seat_number;
   float accZ;
   float gyroY;
-  float x_angle;  // how feathered the blade is, y-axis of the IMU
-  float y_angle;  // catch/finish angle, z-axis of the IMU
+  float x_angle;  // feather: blade twist about the shaft (IMU x-axis)
+  float y_angle;  // sweep: catch/finish angle about vertical (IMU y-axis)
   float force;    // blade force (lbs)
 } struct_message;
 
