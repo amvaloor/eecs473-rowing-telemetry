@@ -101,7 +101,12 @@ class TelemetryViewModel(
     }
 
     fun setUser(source: Int) {
-        state.update { it.copy(user = source) }
+        state.update { current ->
+            current.copy(
+                user = source,
+                forceCurves = emptyMap()
+            )
+        }
     }
 
     private fun startListening() {
@@ -135,8 +140,8 @@ class TelemetryViewModel(
             val now = System.currentTimeMillis()
 
             // per boat
-            val lat = json.getDouble("latitude")
-            val lon = json.getDouble("longitude")
+            val lat = json.optDouble("latitude", Double.NaN)
+            val lon = json.optDouble("longitude", Double.NaN)
 
             // per rower
             val rowers = json.optJSONObject("rowers")
@@ -161,14 +166,20 @@ class TelemetryViewModel(
                 val lastPos = lastGpsPoint
                 val lastTime = lastGpsMilis
                 if (lastPos != null && lastTime != null) {
-                    val secDiff = (now - lastTime) / 1000
-                    val metersDiff = lastPos.distanceToAsDouble(newPos)
-                    val rawSpeed = (metersDiff / secDiff).toFloat()
-                    estimatedSpeed = ((0.3 * rawSpeed) + (0.7 * estimatedSpeed)).toFloat()
-
+                    val secDiff = (now - lastTime) / 1000.0
+                    if (secDiff >= 0.5) {
+                        val metersDiff = lastPos.distanceToAsDouble(newPos)
+                        val rawSpeed = if (metersDiff >= 0.5) {
+                            (metersDiff / secDiff).coerceAtMost(100.0).toFloat()
+                        } else {
+                            0f
+                        }
+                        val safePrevSpeed = if (estimatedSpeed.isFinite()) estimatedSpeed else 0f
+                        estimatedSpeed = ((0.3 * rawSpeed) + (0.7 * safePrevSpeed)).toFloat()
+                        lastGpsPoint = newPos
+                        lastGpsMilis = now
+                    }
                 }
-                lastGpsPoint = newPos
-                lastGpsMilis = now
             }
 
             state.update { currentState ->
@@ -181,7 +192,7 @@ class TelemetryViewModel(
                         curve.clear()
                     }
                     curve.add(newPoint)
-                    if (curve.size > 1000) curve.removeAt(0)
+                    if (curve.size > 500) curve.removeAt(0)
 
                     updatedCurves[rowerNum] = curve
                 }

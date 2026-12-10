@@ -697,7 +697,8 @@ fun DataScreen(
             Row(
                 modifier = Modifier.weight(1f).padding(8.dp)
             ) {
-                SingleValDisplay("Boat Speed", "%.2f".format(speed), Modifier.weight(1f))
+                val safeSpeed = if (speed.isFinite()) speed else 0f
+                SingleValDisplay("Boat Speed", "%.2f".format(safeSpeed), Modifier.weight(1f))
                 RowingVerticalDivider()
                 Button(
                     modifier = Modifier
