@@ -3,10 +3,9 @@
 #include <esp_now.h>
 #include <esp_wifi.h>
 #include <cstring>
-#include "central_unit.h"
+#include "central_unit.h"  // CentralUnit + oar control (OTA/reboot commands, status table, serial console)
 #include "rowing_imu.h"
 #include "rowing_protocol.h"      // shared packet formats (struct_message, commands, status)
-#include "central_oar_control.h"  // OTA/reboot commands, oar status table, serial console
 
 constexpr int MAX_SEATS = static_cast<int>(Rowing::MAX_ROWERS);
 constexpr unsigned long SEAT_TIMEOUT_MS = 1000;
@@ -84,19 +83,33 @@ bool decodeTelemetry(const uint8_t *data, int len, legacy_struct_message &out) {
   return false;
 }
 
-// Callback when ESP-NOW data arrives
+// Callback when ESP-NOW data arrives.
+// Arduino-ESP32 3.x (ESP-IDF 5) passes esp_now_recv_info_t; 2.x (ESP-IDF 4,
+// which the stock PlatformIO espressif32 platform uses) passes the sender MAC.
+static void handleEspNowRecv(const uint8_t *src_addr, const uint8_t *incomingData, int len);
+
+#if ESP_ARDUINO_VERSION >= ESP_ARDUINO_VERSION_VAL(3, 0, 0)
 void OnDataRecv(const esp_now_recv_info_t *info, const uint8_t *incomingData, int len) {
-  if (info == nullptr || info->src_addr == nullptr || incomingData == nullptr) {
+  handleEspNowRecv(info != nullptr ? info->src_addr : nullptr, incomingData, len);
+}
+#else
+void OnDataRecv(const uint8_t *mac, const uint8_t *incomingData, int len) {
+  handleEspNowRecv(mac, incomingData, len);
+}
+#endif
+
+static void handleEspNowRecv(const uint8_t *src_addr, const uint8_t *incomingData, int len) {
+  if (src_addr == nullptr || incomingData == nullptr) {
     return;
   }
 
   // Oar status packets (state / IP / firmware version). Accepted from any
   // MAC so unregistered oars still show up in the 'status' table.
-  if (oarControlHandlePacket(info->src_addr, incomingData, len)) {
+  if (Rowing::oarControlHandlePacket(src_addr, incomingData, len)) {
     return;
   }
 
-  int idx = findSeatIndexByMac(info->src_addr);
+  int idx = findSeatIndexByMac(src_addr);
   if (idx < 0) {
     // Unrecognized MAC address: discard packet
     return;
@@ -118,21 +131,32 @@ void OnDataRecv(const esp_now_recv_info_t *info, const uint8_t *incomingData, in
   Rowing::OarTelemetry telemetry{};
   telemetry.force = incoming.force;
   telemetry.angle = incoming.y_angle;
-  cu.ingest_oar_packet(info->src_addr, telemetry);
+  cu.ingest_oar_packet(src_addr, telemetry);
 
   // Per-packet printing floods Serial at 50 Hz per oar; toggle with 'mon'.
-  if (g_oarMonitor) {
+  if (Rowing::g_oarMonitor) {
     Serial.printf("Seat r%d | Force: %.2f | AngleY: %.2f | GyroY: %.2f\n",
                   idx + 1, incoming.force, incoming.y_angle, incoming.gyroY);
   }
 }
 
 // Callback when an ESP-NOW packet is sent
+static void handleEspNowSent(const uint8_t *mac_addr, esp_now_send_status_t status);
+
+#if ESP_ARDUINO_VERSION >= ESP_ARDUINO_VERSION_VAL(3, 0, 0)
 void OnDataSent(const wifi_tx_info_t *tx_info, esp_now_send_status_t status) {
-  if (!g_oarMonitor && status == ESP_NOW_SEND_SUCCESS) {
+  handleEspNowSent(tx_info != nullptr ? tx_info->des_addr : nullptr, status);
+}
+#else
+void OnDataSent(const uint8_t *mac_addr, esp_now_send_status_t status) {
+  handleEspNowSent(mac_addr, status);
+}
+#endif
+
+static void handleEspNowSent(const uint8_t *mac_addr, esp_now_send_status_t status) {
+  if (!Rowing::g_oarMonitor && status == ESP_NOW_SEND_SUCCESS) {
     return;  // only report failures unless monitoring
   }
-  const uint8_t *mac_addr = (tx_info != nullptr) ? tx_info->des_addr : nullptr;
   char macStr[18] = "00:00:00:00:00:00";
 
   if (mac_addr != nullptr) {
@@ -232,13 +256,13 @@ void setup() {
   }
 
   // Broadcast peer for oar commands (ota / exit / reboot)
-  oarControlBegin();
+  Rowing::oarControlBegin();
 }
 
 void loop() {
   cu.process();
   forwardPhoneMessagesToRower();
-  oarControlConsole();  // serial: ota <seat|all> [s] | exit | reboot | status | mon
+  Rowing::oarControlConsole();  // serial: ota <seat|all> [s] | exit | reboot | status | mon
 
   unsigned long now = millis();
   float angles[MAX_SEATS] = {0};

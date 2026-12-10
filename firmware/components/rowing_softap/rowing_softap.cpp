@@ -56,7 +56,7 @@ bool SoftAP::is_active() const {
   return WiFi.softAPIP() != IPAddress(0, 0, 0, 0);
 }
 
-uint8_t SoftAP::get_client_count() const {}
+uint8_t SoftAP::get_client_count() const { return WiFi.softAPgetStationNum(); }
 void SoftAP::broadcastCounter(int counter) {
   if (ws) {
     ws->broadcastTXT(String(counter).c_str());
