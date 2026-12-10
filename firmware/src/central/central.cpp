@@ -2,6 +2,7 @@
 #include <WiFi.h>
 #include <esp_now.h>
 #include <esp_wifi.h>
+#include <TinyGPSPlus.h>
 #include <cstring>
 #include "central_unit.h"  // CentralUnit + oar control (OTA/reboot commands, status table, serial console)
 #include "rowing_imu.h"
@@ -9,6 +10,13 @@
 
 constexpr int MAX_SEATS = static_cast<int>(Rowing::MAX_ROWERS);
 constexpr unsigned long SEAT_TIMEOUT_MS = 1000;
+
+// --- GPS (TinyGPSPlus on UART2, 9600 baud NMEA) ---
+constexpr int GPS_RX_PIN = 16;  // ESP32 RX <- GPS TX
+constexpr int GPS_TX_PIN = 17;  // ESP32 TX -> GPS RX
+constexpr uint32_t GPS_BAUD = 9600;
+constexpr unsigned long GPS_FIX_MAX_AGE_MS = 3000;     // older fix -> treat as no fix
+constexpr unsigned long GPS_STATUS_INTERVAL_MS = 5000; // serial status line period
 // Set to true once COACH_MAC below holds the coach unit's STA MAC.
 constexpr bool ENABLE_COACH_SEND = true;
 
@@ -52,6 +60,7 @@ struct SeatState {
 };
 
 SeatState seats[MAX_SEATS];
+TinyGPSPlus gps;
 Rowing::CentralUnit cu("RowingTelemetry", "RowingPassword");
 
 int findSeatIndexByMac(const uint8_t *mac) {
@@ -211,8 +220,45 @@ void forwardPhoneMessagesToRower() {
   }
 }
 
+// Feed every byte waiting on UART2 to the NMEA parser. Never blocks: the
+// UART buffers in the background and this drains only what has arrived.
+// Sets lat/lon to the current fix, or 0,0 (the app's "no fix") when there is
+// none or it is older than GPS_FIX_MAX_AGE_MS.
+void serviceGps(double &lat, double &lon) {
+  while (Serial2.available() > 0) {
+    gps.encode(Serial2.read());
+  }
+
+  bool hasFix = gps.location.isValid() && gps.location.age() < GPS_FIX_MAX_AGE_MS;
+  lat = hasFix ? gps.location.lat() : 0.0;
+  lon = hasFix ? gps.location.lng() : 0.0;
+
+  // Status on Serial: on fix gained/lost, then every few seconds. Kept sparse
+  // so it doesn't bury the oar console.
+  static bool lastHasFix = false;
+  static unsigned long lastPrint = 0;
+  unsigned long now = millis();
+  if (hasFix == lastHasFix && now - lastPrint < GPS_STATUS_INTERVAL_MS) {
+    return;
+  }
+  lastHasFix = hasFix;
+  lastPrint = now;
+
+  if (hasFix) {
+    Serial.printf("GPS fix: %.6f, %.6f | %02u:%02u:%02u UTC | %lu sats\n", lat, lon,
+                  gps.time.hour(), gps.time.minute(), gps.time.second(),
+                  static_cast<unsigned long>(gps.satellites.value()));
+  } else if (gps.charsProcessed() < 10) {
+    Serial.println("GPS: no data - check GPS TX -> GPIO 16 wiring and 5V power.");
+  } else {
+    Serial.printf("GPS: connected (%lu valid sentences), waiting for satellite fix...\n",
+                  static_cast<unsigned long>(gps.passedChecksum()));
+  }
+}
+
 void setup() {
   Serial.begin(115200);
+  Serial2.begin(GPS_BAUD, SERIAL_8N1, GPS_RX_PIN, GPS_TX_PIN);
   delay(1500);
 
   WiFi.mode(WIFI_AP_STA);
@@ -264,6 +310,10 @@ void setup() {
 }
 
 void loop() {
+  double gpsLat = 0.0;
+  double gpsLon = 0.0;
+  serviceGps(gpsLat, gpsLon);
+
   cu.process();
   forwardPhoneMessagesToRower();
   Rowing::oarControlConsole();  // serial: ota <seat|all> [s] | exit | reboot | status | mon
@@ -287,14 +337,9 @@ void loop() {
     }
   }
 
-  static double lat = 42.2776;
-  static double lon = -83.7409;
   static unsigned long lastSend = 0;
-
   if (now - lastSend >= 100) {
     lastSend = now;
-    cu.rower_data_send(angles, forces, active, lat, lon);
-    lat -= 0.001;
-    lon += 0.001;
+    cu.rower_data_send(angles, forces, active, gpsLat, gpsLon);
   }
 }
